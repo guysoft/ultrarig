@@ -91,7 +91,11 @@ fn probe(stock_path: &str, app_path: &str, steps: u64) -> Result<(), String> {
             .ok()
             .and_then(|v| usize::from_str_radix(v.trim_start_matches("0x"), 16).ok())
             .unwrap_or(0xa3000);
-        for b in &mut stock.flash[from..] {
+        let to: usize = env::var("FM1_FILL_TO")
+            .ok()
+            .and_then(|v| usize::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(stock.flash.len());
+        for b in &mut stock.flash[from..to] {
             *b = byte;
         }
     }
@@ -106,6 +110,14 @@ fn probe(stock_path: &str, app_path: &str, steps: u64) -> Result<(), String> {
         }
         *b ^= ks as u8;
         ks = (ks << 1) ^ if ks & 0x8000 != 0 { 0x1021 } else { 0 };
+    }
+    // Boot on a flash chip another boot left behind (FM1_FLASH_IN), as a pedal does across
+    // power cycles: the vendor config areas get written on the first run and read on the next.
+    if let Ok(inp) = env::var("FM1_FLASH_IN") {
+        let prev = fs::read(&inp).map_err(|e| format!("{inp}: {e}"))?;
+        if prev.len() == stock.flash.len() {
+            stock.flash.copy_from_slice(&prev);
+        }
     }
     stock.xip = plain;
     stock.app_end = XIP_FLASH_OFFSET + app.len();

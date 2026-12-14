@@ -90,9 +90,18 @@ catches the reboot: a deliberate NULL read (`0x0004` then `0x0000`), the AXI-rea
 message word of `0x0000ff00` (event type `0xFF`) - the same shape as the stock V17 crash - and
 a return address of `0x0206beb4` just after `call 0x01c00efa` into the RAM DSP library.
 
-Filling the areas the update package leaves erased (`0xA3000` up: VM config, BTIF pairing, USR
-presets) with zeros moves the first reboot from 292 ms to 149 s, so the `0xFF` event comes from
-flash-resident data the pedal has and the package does not. Audio still never starts either way.
+Filling the areas the update package leaves erased with zeros moves the reboot:
+
+| Area zeroed | First reboot |
+|---|---|
+| none (package as shipped) | 292 ms |
+| BTIF only (`0xBE000..0xBF000`) | 292 ms |
+| VM only (`0xAE000..0xBE000`) | 2682 ms |
+| everything above `0xA3000` | 149 s |
+
+so it is the **VM vendor-config area** the firmware cannot do without. Booting three times in a
+row on the flash the previous boot left behind (`FM1_FLASH_IN` / `FM1_FLASH_OUT`) does not repair
+it: boots 2 and 3 reboot at 284 ms again. Audio never starts in any of these runs.
 
 ## Blocked on
 
