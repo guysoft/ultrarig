@@ -261,6 +261,33 @@ Also fixed while here: the debug pc/sp snapshots were shared between the two cor
 report mixed core 0 and core 1. `LAST_PC1`/`pc1=` now separate them (`pc0=0x02086f40
 pc1=0x0200772a`).
 
+## The queue itself (2026-12-14, seventh pass)
+
+Instrumenting the take (`0x0206ba80`) shows the queue is a sentinel list whose head lives at
+`[0x01C2BC64]`, and it works: `0x0206baa6` (the "got a message" exit) is reached with
+
+```
+break c0 pc=0x0206baa6 r0=0x01c326ac r1=0x01c13654 r2=0x1 r4=0x1c54880 ...
+```
+
+so messages are taken and handed to the caller. `0x01C13654` is not the queue - it is the
+per-core lock counter the take increments (`[0x01C13654 + cnum*4] += 1`), and zero there is
+correct.
+
+It is also never written after boot. `FM1_RAMW_TRACE=0x01c13640:0x01c13680` (moved into the inline
+store, which is the only path plain RAM stores take) shows exactly one writer, the BSS clear:
+
+```
+ramw 0x01c13640 <- 0x00000000 pc=0x020001ca
+ramw 0x01c13644 <- 0x00000000 pc=0x020001ca
+...
+```
+
+So that global is not the bug. What remains is the fault shape itself: two consecutive reads of
+`0x0004` and then `0x0000`, which is what a routine does when it walks a struct through a NULL
+pointer (`p->field`, then `p->field2`) - consistent with a task entry given a NULL argument
+rather than with a corrupt queue.
+
 ## Blocked on
 
 The firmware needs the factory contents of VM/BTIF/USR that only a real unit or M-VAVE's image

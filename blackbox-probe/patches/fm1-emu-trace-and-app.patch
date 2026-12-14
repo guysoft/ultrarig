@@ -152,7 +152,7 @@ index 277d578..bd72fc3 100644
          }
      }
 diff --git a/crates/fm1-soc/src/lib.rs b/crates/fm1-soc/src/lib.rs
-index bbccae2..d76af38 100644
+index bbccae2..6ccf4c2 100644
 --- a/crates/fm1-soc/src/lib.rs
 +++ b/crates/fm1-soc/src/lib.rs
 @@ -238,6 +238,9 @@ pub enum Board {
@@ -290,7 +290,33 @@ index bbccae2..d76af38 100644
              Board::Fm1 => Some(self.sfr_get(0x50080) & 0x100 != 0),
              Board::Smk37 => (self.sfr_get(0x51020) & 0x10 == 0).then(|| self.sfr_get(0x50040) & 0x20 != 0),
          }
-@@ -1391,13 +1468,38 @@ impl Soc {
+@@ -1350,6 +1427,25 @@ impl Bus for Soc {
+             return self.ram.write32((o & !3) as u32, value);
+         }
+         if o as u64 + 4 <= self.ram.len() as u64 {
++            // FM1_RAMW_TRACE=from:to (hex): watch stores into a RAM range. Here, not in
++            // `write32_slow`: plain RAM stores never reach the slow path.
++            static RANGE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
++            let range = RANGE.get_or_init(|| {
++                std::env::var("FM1_RAMW_TRACE").ok().and_then(|spec| {
++                    let (a, b) = spec.split_once(':')?;
++                    Some((u32::from_str_radix(a.trim_start_matches("0x"), 16).ok()?, u32::from_str_radix(b.trim_start_matches("0x"), 16).ok()?))
++                })
++            });
++            if let Some((a, b)) = *range {
++                if (a..b).contains(&addr) {
++                    use std::sync::atomic::{AtomicU32, Ordering};
++                    static N: AtomicU32 = AtomicU32::new(0);
++                    if N.fetch_add(1, Ordering::Relaxed) < 200 {
++                        let pc = LAST_PC.load(Ordering::Relaxed);
++                        eprintln!("ramw {addr:#010x} <- {value:#010x} pc={pc:#010x}");
++                    }
++                }
++            }
+             return self.ram.write32(o as u32, value);
+         }
+         self.write32_slow(addr, value)
+@@ -1391,13 +1487,38 @@ impl Soc {
              Region::Usb if (usb::USB_LO..=usb::USB_HI).contains(&addr) => self.usb.read(addr, self.periph.cycles),
              // (the second USB PHY ready: bit 4 of its control word, once it is powered up)
              Region::Usb if addr == 0x16800 => self.sfr_get(addr) | 0x10,
@@ -330,7 +356,7 @@ index bbccae2..d76af38 100644
                  let v = self.sfr_get(addr);
                  if addr == 0x11978 { (v & !0xff00) | 0x4_0000 | 0x8000 | 0x20 } else { v }
              }
-@@ -1429,6 +1531,13 @@ impl Soc {
+@@ -1429,6 +1550,13 @@ impl Soc {
              // SPI2: transfers finish at once (CON bit 15 reads done)
              Region::Spi2 => self.sfr_get(addr) | if addr == 0x11e00 { 0x8000 } else { 0 },
              Region::Spi1 => {
@@ -344,7 +370,7 @@ index bbccae2..d76af38 100644
                  if addr == 0x11d00 {
                      // CON: transfer-done, once the bytes have gone out (the FM-1 without `lcd_timed`:
                      // always, so polls finish)
-@@ -1491,7 +1600,25 @@ impl Soc {
+@@ -1491,7 +1619,25 @@ impl Soc {
      fn write32_slow(&mut self, addr: u32, value: u32) {
          match self.region(addr) {
              Region::Xip | Region::XipFlash => self.log_unknown(addr, 4, true, value), // flash writes go via the ROM
@@ -371,7 +397,7 @@ index bbccae2..d76af38 100644
              Region::Ovl => self.ovl.write32_end(addr - OVL_BASE, value),
              Region::Sram2 => self.sram2.write32_end(addr - SRAM2_BASE, value),
              Region::Irqc => {
-@@ -1518,6 +1645,15 @@ impl Soc {
+@@ -1518,6 +1664,15 @@ impl Soc {
                  }
              }
              Region::Gpio => {
@@ -387,7 +413,7 @@ index bbccae2..d76af38 100644
                  if let Some(h) = self.gpio_writes.as_mut() {
                      *h.entry(addr).or_insert(0) += 1;
                  }
-@@ -1557,6 +1693,14 @@ impl Soc {
+@@ -1557,6 +1712,14 @@ impl Soc {
                  }
              }
              Region::Clk => {
@@ -402,7 +428,7 @@ index bbccae2..d76af38 100644
                  if addr == 0x10008 && value & 8 != 0 && self.sfr_get(addr) & 8 == 0 && !self.cpu1_released_once {
                      // (once, as C1_CON's: set again later, with core 1 running, nothing would take
                      // the latch, and the runner would stop cpu0 after every block call)
-@@ -1581,7 +1725,23 @@ impl Soc {
+@@ -1581,7 +1744,23 @@ impl Soc {
                      self.sfr_set(addr, value);
                  }
              }
