@@ -288,6 +288,46 @@ So that global is not the bug. What remains is the fault shape itself: two conse
 pointer (`p->field`, then `p->field2`) - consistent with a task entry given a NULL argument
 rather than with a corrupt queue.
 
+## The safe-mode crash is the Bluetooth stack (2026-12-14, eighth pass)
+
+Task-entry instrumentation settles it. The task that faults enters exactly once, with a NULL
+argument:
+
+```
+--break-pc 0x2086ef8
+break c0 pc=0x02086ef8 [439870206] sp=0x01c57e7c rets=0 r0-11=[0, a5a5a5a5, ...]
+```
+
+and its creation site names it:
+
+```
+02083e54  r0 = 0x02086EF8        ; task entry
+02083e5a  r1 = 0x02065BCC        ; "btstack"
+02083e60  call 0x02001034        ; task create
+```
+
+So the crashing task is **`btstack`**, started with a NULL context. The supervisor that starts it
+parks afterwards (`r0 = 6000; sleep; goto`), and before starting it it waits on the baseband:
+
+```
+0208fd14  r2 = 0x0003101C          ; BBP port
+0208fd1a  r3 = [r2+0]
+0208fd1c  if ((r3 & 0x20000) != 0) goto 0x0208fd1a   ; wait while the RF die is busy
+```
+
+| RF-die reads | outcome |
+|---|---|
+| `0` (unmodelled default) | "not busy" at once: BT init runs against a dead radio, `btstack` gets a NULL context, NULL deref, reboot, safe mode |
+| `0xFFFFFFFF` (`FM1_RF=ones`) | busy forever: **no reboot at all** (`resets=0`), boot parks on that poll |
+
+That is why stock V17 and UltraRig both die the same way: both start the BT stack. Audio, the
+preset/VM areas and the RAM library are not implicated.
+
+Modelling the RF die is the remaining work, and `vibe/mvave/firmware/third_party/optimist_ble/hal/
+fm1_ble_rf.h` documents the protocol locally: 0x14028 is `[22:20] busy, 0x10000 | address << 8 |
+command`, and a BBP transaction on 0x3101C is `0x5B0000 | command << 8 | address`, with the LUT
+values the stock firmware expects in `ble_rf_tables_v15.h`.
+
 ## Blocked on
 
 The firmware needs the factory contents of VM/BTIF/USR that only a real unit or M-VAVE's image

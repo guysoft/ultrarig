@@ -152,7 +152,7 @@ index 277d578..bd72fc3 100644
          }
      }
 diff --git a/crates/fm1-soc/src/lib.rs b/crates/fm1-soc/src/lib.rs
-index bbccae2..6ccf4c2 100644
+index bbccae2..2989117 100644
 --- a/crates/fm1-soc/src/lib.rs
 +++ b/crates/fm1-soc/src/lib.rs
 @@ -238,6 +238,9 @@ pub enum Board {
@@ -370,7 +370,20 @@ index bbccae2..6ccf4c2 100644
                  if addr == 0x11d00 {
                      // CON: transfer-done, once the bytes have gone out (the FM-1 without `lcd_timed`:
                      // always, so polls finish)
-@@ -1491,7 +1619,25 @@ impl Soc {
+@@ -1464,6 +1592,12 @@ impl Soc {
+                     self.bus_invalid(4); // a read of the NULL page (DBG_MSG bit 4, AXI read)
+                 }
+                 self.log_unknown(addr, 4, false, 0);
++                // FM1_RF=ones: the RF die / BBP window reads all ones (the "no radio" pattern)
++                if let Ok(v) = std::env::var("FM1_RF") {
++                    if v == "ones" && ((0x14000..0x14100).contains(&addr) || (0x31000..0x31100).contains(&addr)) {
++                        return 0xffff_ffff;
++                    }
++                }
+                 0
+             }
+         }
+@@ -1491,7 +1625,25 @@ impl Soc {
      fn write32_slow(&mut self, addr: u32, value: u32) {
          match self.region(addr) {
              Region::Xip | Region::XipFlash => self.log_unknown(addr, 4, true, value), // flash writes go via the ROM
@@ -397,7 +410,7 @@ index bbccae2..6ccf4c2 100644
              Region::Ovl => self.ovl.write32_end(addr - OVL_BASE, value),
              Region::Sram2 => self.sram2.write32_end(addr - SRAM2_BASE, value),
              Region::Irqc => {
-@@ -1518,6 +1664,15 @@ impl Soc {
+@@ -1518,6 +1670,15 @@ impl Soc {
                  }
              }
              Region::Gpio => {
@@ -413,7 +426,7 @@ index bbccae2..6ccf4c2 100644
                  if let Some(h) = self.gpio_writes.as_mut() {
                      *h.entry(addr).or_insert(0) += 1;
                  }
-@@ -1557,6 +1712,14 @@ impl Soc {
+@@ -1557,6 +1718,14 @@ impl Soc {
                  }
              }
              Region::Clk => {
@@ -428,7 +441,7 @@ index bbccae2..6ccf4c2 100644
                  if addr == 0x10008 && value & 8 != 0 && self.sfr_get(addr) & 8 == 0 && !self.cpu1_released_once {
                      // (once, as C1_CON's: set again later, with core 1 running, nothing would take
                      // the latch, and the runner would stop cpu0 after every block call)
-@@ -1581,7 +1744,23 @@ impl Soc {
+@@ -1581,7 +1750,23 @@ impl Soc {
                      self.sfr_set(addr, value);
                  }
              }
