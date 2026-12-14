@@ -356,6 +356,24 @@ the step-accurate pc histogram puts almost all of the time in the calibrated del
 `0x02090344..0x02090348` (`r0 = 4000000 / clk * -1000`, spun down) plus the P33 helper - i.e. the
 Bluetooth supervisor's `sleep(6000)` cycle - and no ALNK register is written yet.
 
+## The throughput ceiling (2026-12-14, tenth pass)
+
+Raising the BT block's interrupts once after `rf_init` (`FM1_BLE_IRQ=2500`, IRQ 45 and 29 added to
+the pending set) does not move the boot: the app stays on the splash with `lcd_frames=127` and no
+ALNK write. Zero-filling the VM, the BTIF or everything above `0xA3000` does not help either (with
+those fills the splash does not even draw).
+
+The run also measures the ceiling that decides this project:
+
+```
+2500000000 steps -> time_ms=6433 emulated, wall=126.48 s      (5.1 % of real time, ~20x too slow)
+```
+
+The pedal's core is 396 MHz and executes roughly one instruction a cycle, so running it needs
+~396 M instructions/s; this emulator does ~20 M/s on this workload (and was 47-63 M/s on the
+earlier boot loops). The firmware cannot be run in real time - not in wasm, which is slower again -
+and a non-real-time rendering would need about twenty minutes of compute per minute of audio.
+
 ## Blocked on
 
 The firmware needs the factory contents of VM/BTIF/USR that only a real unit or M-VAVE's image
