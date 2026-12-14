@@ -148,7 +148,7 @@ index 277d578..bd72fc3 100644
          }
      }
 diff --git a/crates/fm1-soc/src/lib.rs b/crates/fm1-soc/src/lib.rs
-index bbccae2..3dede20 100644
+index bbccae2..4173460 100644
 --- a/crates/fm1-soc/src/lib.rs
 +++ b/crates/fm1-soc/src/lib.rs
 @@ -238,6 +238,9 @@ pub enum Board {
@@ -182,7 +182,32 @@ index bbccae2..3dede20 100644
  pub struct Soc {
      pub board: Board,
      /// The FM-1's flash part (its JEDEC id; `set_flash_part`): the stock Puya unless asked.
-@@ -876,6 +886,23 @@ impl Soc {
+@@ -821,6 +831,24 @@ impl Soc {
+             self.refill.half(adr, &half);
+             self.refill.buf = half;
+         }
++        // the capture channel: the input DMA writes the half buffer the firmware just freed, its
++        // samples left-justified 24-bit, left channel carrying the input (the Black Box's guitar
++        // is wired to the left channel only)
++        if let Some((adr, words)) = due.audio_capture {
++            let mut i = 0;
++            while i < words {
++                let s = self.periph.next_input() as i32;
++                self.write32(adr.wrapping_add(i * 4), ((s << 8) as u32) & 0x00ff_ffff);
++                if i + 1 < words {
++                    self.write32(adr.wrapping_add((i + 1) * 4), 0);
++                }
++                i += 2;
++            }
++            self.periph.audio_captures += 1;
++            if self.audio_trace {
++                eprintln!("capture {} ms {}", self.periph.ms(), self.periph.cycles);
++            }
++        }
+     }
+ 
+     /// A USB cable to a host (usb.rs): the SIE answers, and a frame every millisecond.
+@@ -876,6 +904,23 @@ impl Soc {
      }
  
      fn log_unknown(&mut self, addr: u32, width: u8, is_write: bool, value: u32) {
@@ -206,7 +231,7 @@ index bbccae2..3dede20 100644
          self.unknown_log.push(UnknownAccess {
              addr,
              width,
-@@ -952,6 +979,9 @@ impl Soc {
+@@ -952,6 +997,9 @@ impl Soc {
      /// report reads both); fm1-emu did not have them, so code that trips one on an FM-1 (a probe
      /// run from RAM outside the PC limits, 2026-10-24) ran on here.
      pub fn guard_trip(&mut self, bit: u32) {
@@ -216,7 +241,7 @@ index bbccae2..3dede20 100644
          self.dbg_cause |= 1 << bit;
          if bit == 12 {
              // once per acknowledgement (`pc_guard_spent`)
-@@ -1073,6 +1103,10 @@ impl Soc {
+@@ -1073,6 +1121,10 @@ impl Soc {
      /// IOMAP_CON1 bit 4 picks pin group A), or None: the SMK-37's pad LEDs (group B).
      fn lcd_dc(&mut self) -> Option<bool> {
          match self.board {
@@ -227,7 +252,7 @@ index bbccae2..3dede20 100644
              Board::Fm1 => Some(self.sfr_get(0x50080) & 0x100 != 0),
              Board::Smk37 => (self.sfr_get(0x51020) & 0x10 == 0).then(|| self.sfr_get(0x50040) & 0x20 != 0),
          }
-@@ -1391,13 +1425,38 @@ impl Soc {
+@@ -1391,13 +1443,38 @@ impl Soc {
              Region::Usb if (usb::USB_LO..=usb::USB_HI).contains(&addr) => self.usb.read(addr, self.periph.cycles),
              // (the second USB PHY ready: bit 4 of its control word, once it is powered up)
              Region::Usb if addr == 0x16800 => self.sfr_get(addr) | 0x10,
@@ -267,7 +292,7 @@ index bbccae2..3dede20 100644
                  let v = self.sfr_get(addr);
                  if addr == 0x11978 { (v & !0xff00) | 0x4_0000 | 0x8000 | 0x20 } else { v }
              }
-@@ -1429,6 +1488,13 @@ impl Soc {
+@@ -1429,6 +1506,13 @@ impl Soc {
              // SPI2: transfers finish at once (CON bit 15 reads done)
              Region::Spi2 => self.sfr_get(addr) | if addr == 0x11e00 { 0x8000 } else { 0 },
              Region::Spi1 => {
@@ -281,7 +306,7 @@ index bbccae2..3dede20 100644
                  if addr == 0x11d00 {
                      // CON: transfer-done, once the bytes have gone out (the FM-1 without `lcd_timed`:
                      // always, so polls finish)
-@@ -1518,6 +1584,15 @@ impl Soc {
+@@ -1518,6 +1602,15 @@ impl Soc {
                  }
              }
              Region::Gpio => {
@@ -297,7 +322,7 @@ index bbccae2..3dede20 100644
                  if let Some(h) = self.gpio_writes.as_mut() {
                      *h.entry(addr).or_insert(0) += 1;
                  }
-@@ -1557,6 +1632,14 @@ impl Soc {
+@@ -1557,6 +1650,14 @@ impl Soc {
                  }
              }
              Region::Clk => {
@@ -312,7 +337,7 @@ index bbccae2..3dede20 100644
                  if addr == 0x10008 && value & 8 != 0 && self.sfr_get(addr) & 8 == 0 && !self.cpu1_released_once {
                      // (once, as C1_CON's: set again later, with core 1 running, nothing would take
                      // the latch, and the runner would stop cpu0 after every block call)
-@@ -1581,7 +1664,23 @@ impl Soc {
+@@ -1581,7 +1682,23 @@ impl Soc {
                      self.sfr_set(addr, value);
                  }
              }
@@ -388,10 +413,102 @@ index 4480ddb..c2b791d 100644
                      return self.regs[i];
                  }
 diff --git a/crates/fm1-soc/src/periph.rs b/crates/fm1-soc/src/periph.rs
-index ce8bdfa..81a0347 100644
+index ce8bdfa..39c8d93 100644
 --- a/crates/fm1-soc/src/periph.rs
 +++ b/crates/fm1-soc/src/periph.rs
-@@ -1076,6 +1076,13 @@ impl Periph {
+@@ -223,12 +223,22 @@ pub struct Periph {
+     alnk_con3: u32,
+     alnk_pend: u32,
+     alnk_adr: u32,
++    /// The capture channel's buffer (0x12E14): the input DMA's half buffers land here.
++    alnk_rx: u32,
+     alnk_len: u32,
+     alnk_half: u32,
+     alnk_next: u64,
+     /// Interleaved L/R 16-bit samples played so far.
+     pub audio: Vec<i16>,
+     pub audio_halves: u64,
++    /// Capture halves filled so far (the input DMA's).
++    pub audio_captures: u64,
++    /// Samples waiting for the capture DMA, 16-bit (empty and no tone: silence).
++    pub audio_in: std::collections::VecDeque<i16>,
++    /// A test tone for the capture channel, `Some(hz)`: what a guitar lead would carry.
++    pub tone_hz: Option<f64>,
++    tone_rate: f64,
++    tone_phase: f64,
+     // SARADC
+     adc_con: u32,
+     pub adc_value: [u16; 16],
+@@ -406,11 +416,17 @@ impl Default for Periph {
+             alnk_con3: 0,
+             alnk_pend: 0,
+             alnk_adr: 0,
++            alnk_rx: 0,
+             alnk_len: 0,
+             alnk_half: 0,
+             alnk_next: u64::MAX,
+             audio: Vec::new(),
+             audio_halves: 0,
++            audio_captures: 0,
++            audio_in: std::collections::VecDeque::new(),
++            tone_hz: None,
++            tone_rate: 48_000.0,
++            tone_phase: 0.0,
+             adc_con: 0,
+             adc_value,
+             ilat: 0,
+@@ -476,6 +492,8 @@ impl Default for Periph {
+ pub struct Due {
+     /// A half buffer finished playing: (RAM address, words).
+     pub audio_half: Option<(u32, u32)>,
++    /// A half buffer finished capturing (the input channel): (RAM address, words).
++    pub audio_capture: Option<(u32, u32)>,
+     /// A UART byte the RX DMA wrote: (address, byte).
+     pub uart_rx: Option<(u32, u8)>,
+     /// A USB frame is due (the SoC runs the host's millisecond: usb.rs).
+@@ -543,6 +561,20 @@ impl Periph {
+         self.tmr[i].next = self.cycles + self.tmr_cycles(i, left);
+     }
+ 
++    /// The next sample the capture DMA takes: a queued one, the test tone, or silence.
++    pub fn next_input(&mut self) -> i16 {
++        if let Some(s) = self.audio_in.pop_front() {
++            return s;
++        }
++        let Some(hz) = self.tone_hz else { return 0 };
++        self.tone_phase += hz / self.tone_rate;
++        if self.tone_phase >= 1.0 {
++            self.tone_phase -= 1.0;
++        }
++        let amp = 0.25 * i16::MAX as f64;
++        (amp * (self.tone_phase * std::f64::consts::TAU).sin()) as i16
++    }
++
+     /// The OS tick: 10 ms however the period register is scaled (os_start writes clk/100).
+     fn tick_period(&self) -> u64 {
+         (self.hz / 100).max(1)
+@@ -630,6 +662,11 @@ impl Periph {
+         if self.cycles >= self.alnk_next {
+             let words = self.alnk_len.max(2);
+             due.audio_half = Some((self.alnk_adr.wrapping_add(self.alnk_half * words * 4), words));
++            // the capture channel runs off the same halves (CH1 RX in CON1); with no address set
++            // the firmware uses the transmit channel alone
++            if self.alnk_rx != 0 {
++                due.audio_capture = Some((self.alnk_rx.wrapping_add(self.alnk_half * words * 4), words));
++            }
+             self.alnk_half ^= 1;
+             // every channel CON1 sets up pends with the block: FM1 Open's driver takes its
+             // interrupt from the receive channel 0 (pending bit 4), the stock one from transmit
+@@ -1022,6 +1059,8 @@ impl Periph {
+             0x12e04 => self.alnk_con1,
+             0x12e08 => self.alnk_pend,
+             0x12e0c => self.alnk_con3,
++            0x12e10 => self.alnk_adr,
++            0x12e14 => self.alnk_rx,
+             0x12e1c => self.alnk_adr,
+             0x12e20 => self.alnk_len,
+             // conversions are instant: done (bit 7) once started. Bit 4 reads as written
+@@ -1076,6 +1115,13 @@ impl Periph {
          // Felucca and its forks scan the matrix with ~0.5 M writes a second) but PD0, the flash
          // chip select, nor for the counters' words that ignore writes (the stock firmware's core
          // 1 writes TIMER5's ~1.3 M times a second).
@@ -405,7 +522,20 @@ index ce8bdfa..81a0347 100644
          let untimed = matches!(addr, 0x13100 | 0x13104) && self.board != crate::Board::Smk37
              || matches!(addr, 0x50000..=0x501ff) && addr != 0x500c0
              || matches!(addr, 0x10808 | 0x10904);
-@@ -1163,10 +1170,11 @@ impl Periph {
+@@ -1142,7 +1188,11 @@ impl Periph {
+             0x12e04 => self.alnk_con1 = v & 0xffff,
+             0x12e08 => self.alnk_pend &= !((v & 0xf) << 4), // bits 0-3 clear pendings 4-7
+             0x12e0c => self.alnk_con3 = v & 0xff,
+-            0x12e1c => self.alnk_adr = v,
++            // the buffer addresses, as the Black Box's own audio driver writes them
++            // (disposition-mvave-blackbox-pedal firmware/boards/blackbox/audio.h: +0x10 transmit,
++            // +0x14 capture); the FM-1's HAL writes the transmit one at +0x1C
++            0x12e10 | 0x12e1c => self.alnk_adr = v,
++            0x12e14 => self.alnk_rx = v,
+             0x12e20 => self.alnk_len = v & 0xffff,
+             0x13100 => {
+                 // bit 6 with bit 4 (enable) starts a conversion, which finishes at once; with
+@@ -1163,10 +1213,11 @@ impl Periph {
                              let ch = (v >> 8) & 0xf;
                              self.adc_sample = self.row_reading(ch).unwrap_or(self.adc_value[ch as usize]);
                              self.adc_done = true;

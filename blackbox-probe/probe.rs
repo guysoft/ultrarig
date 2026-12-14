@@ -148,6 +148,13 @@ fn probe(stock_path: &str, app_path: &str, steps: u64) -> Result<(), String> {
             }
         }
     }
+    // The guitar input: what the capture channel (0x12E14) reads. FM1_AUDIO_IN_TONE=<hz>.
+    if let Ok(hz) = env::var("FM1_AUDIO_IN_TONE") {
+        if let Ok(hz) = hz.parse::<f64>() {
+            machine.soc.periph.tone_hz = Some(hz);
+            eprintln!("capture tone {hz} Hz");
+        }
+    }
     if env::var_os("FM1_USB").is_some() {
         let hz = machine.soc.periph.hz;
         machine.soc.usb.plug(hz);
@@ -156,12 +163,13 @@ fn probe(stock_path: &str, app_path: &str, steps: u64) -> Result<(), String> {
     run(&mut machine, steps);
     let soc = &machine.soc;
     eprintln!(
-        "time_ms={} cpu0={:#010x} cpu1={:?} resets={} audio_halves={} lcd_frames={}",
+        "time_ms={} cpu0={:#010x} cpu1={:?} resets={} audio_halves={} audio_captures={} lcd_frames={}",
         soc.periph.ms(),
         machine.cpu.pc,
         machine.cpu1.as_ref().map(|cpu| format!("{:#010x}", cpu.pc)),
         soc.resets,
         soc.periph.audio_halves,
+        soc.periph.audio_captures,
         soc.lcd.frames,
     );
     if let Ok(spec) = env::var("FM1_DUMP") {
