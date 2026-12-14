@@ -243,8 +243,19 @@ Two conclusions from that:
    what a working RTOS message wait would do. The 0xFF event type the dispatcher rejects
    (`type - 0x4001 > 6`) is then uninitialised stack, not a posted message.
 
-That points at the emulator's **task-blocking / context-switch behaviour** rather than at missing
-flash data: a task that should sleep on an empty queue returns immediately here.
+Disassembling the receive itself shows how it blocks - by polling, not by a scheduler sleep:
+
+```
+0206be68  call 0x0206ba80            ; take one message, 0 = none
+0206be6e  if (r5 == 0) goto 0x0206be60
+0206be60  r0 = 2
+0206be62  call 0x0206bad0            ; sleep(2) and come back
+```
+
+So the loop *does* wait for a message. The fault is therefore the opposite of a missing block: the
+take returns **success with a message whose type word the dispatcher rejects** (the `0xFF` on the
+stack), and the queue it takes from is the zero-initialised global at `0x01C13654`. Next target:
+why that take reports a message at all when the queue was never filled.
 
 Also fixed while here: the debug pc/sp snapshots were shared between the two cores, so every
 report mixed core 0 and core 1. `LAST_PC1`/`pc1=` now separate them (`pc0=0x02086f40
