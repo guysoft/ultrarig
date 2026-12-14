@@ -28,10 +28,16 @@ Reference SHA-256 values:
 | Stock V17 `.fwsc` | `fa8e38dadf871c162e51b89d89a36d0117d93adca413a86516ad3f4dbaba9382` |
 | UltraRig app | `952706b2efbd10438bb45f3e5e1a3264fef2c031c29465ddcd015da86daf4684` |
 
-The firmware executes on both cores and starts triggering audio DMA, but
-repeatedly requests a software reset (`PR_PWR`). In the reference run there
-were 24 resets and 23 audio half-buffer events, with no LCD frames. The probe
-exits nonzero. DMA activity does not establish that samples were processed.
-The next step is to trace and fix the reset in the emulator, then verify that
-known input samples pass through the firmware and respond to a preset change
-before wiring the emulator to an AudioWorklet.
+The firmware executes on both cores, registers its `usr_app_task`, and starts
+triggering audio DMA, but it repeatedly requests a software reset. Stock V17
+resets the same way after ~149 ms, so this is an emulator gap rather than an
+UltraRig defect. The requesting path is the fault dispatcher at `0x020004c0`,
+which falls through to the power-reset sequence at `0x02000572` when it cannot
+classify the cause. No LCD frame is ever produced, so the chain never starts.
+
+Speed is the second open question. This workload ran at 47 M instructions/s
+interpreted and 63 M/s with the JIT enabled, while the pedal needs two cores at
+396 MHz, i.e. about 792 M instructions/s. The published FM-1 figures for the
+wasm build are 0.53–1.62x real time at 240 MHz, which leaves the browser build
+several times short of what a live pedal would need. Both the boot fix and a
+large performance win have to land before a browser demo is realistic.
