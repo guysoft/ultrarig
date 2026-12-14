@@ -235,6 +235,17 @@ fn probe(stock_path: &str, app_path: &str, steps: u64) -> Result<(), String> {
         fs::write(&out, &soc.flash.mem).map_err(|e| format!("{out}: {e}"))?;
         eprintln!("flash written to {out}");
     }
+    if fm1_soc::WATCH_HIT.load(std::sync::atomic::Ordering::Relaxed) {
+        let r: Vec<String> = (0..6)
+            .map(|i| {
+                format!(
+                    "{:#010x}",
+                    fm1_soc::WATCH_REGS[i].load(std::sync::atomic::Ordering::Relaxed)
+                )
+            })
+            .collect();
+        eprintln!("watch pc hit: r0..r4={} sp={}", r[..5].join(" "), r[5]);
+    }
     let console = soc.console_string();
     for line in console
         .lines()
