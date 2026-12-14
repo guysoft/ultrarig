@@ -41,7 +41,8 @@ fn run(machine: &mut Machine, steps: u64) {
                 machine.cpu.pc
             );
         }
-        if run.is_err() {
+        if let Err(e) = run {
+            eprintln!("run stopped: {e}");
             break;
         }
         if !dumped && (0x2090344..=0x209034a).contains(&machine.cpu.pc) {

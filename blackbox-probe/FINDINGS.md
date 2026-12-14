@@ -152,6 +152,12 @@ left behind, with the VM zeroed first, gives:
 | 1 | VM zeroed | 2682 ms |
 | 2 | flash from boot 1 | 1032 ms |
 
+A larger RAM does not help either. `FM1_RAM` above 1 MiB wedges the machine: `cpu0` spins in RAM
+code at `0x01c00cde` and every `Machine::run` returns at once with a reset still pending
+(`resets=0`, `cpu1=None`), so the 1 MiB map is the only one that reaches the UI. The firmware does
+clear from `0x01F00000`, which is past a 1 MiB map — that is the SDRAM window its boot sector
+configures (`ENABLE_SDRAM`, `SDRAM_SIZE` in the `isd_config` at flash `0x3992`), not more SRAM.
+
 and the VM area is still untouched afterwards (0 bytes). So zeroing only shifts *when* the
 firmware gives up; it is not the data the firmware is missing, and no boot repairs it.
 
