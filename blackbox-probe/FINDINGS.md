@@ -163,19 +163,21 @@ firmware gives up; it is not the data the firmware is missing, and no boot repai
 
 ## How the RAM DSP library gets there (2026-12-14, fourth pass)
 
-Watching the fill directly does not work: the block runner writes RAM inline, so a bus-level
-trace of `0x01C00000..0x01C10800` logs nothing (`FM1_RAMW_TRACE`). Fingerprinting instead:
+**Corrected (2026-12-14, fifth pass):** an earlier pass reported the RAM library was not a copy
+anywhere in the app image. That was a byte-order mistake - `FM1_DUMP` prints numeric words, and
+the library was compared with each word's bytes reversed. With memory order it is a verbatim
+copy:
 
 | Test | Result |
 |---|---|
-| 16-byte chunks of the RAM library found verbatim in the app image | **0 of 32** |
-| the same, after undoing the SFC keystream (a scrambled copy) | 0 matches |
-| the same, against the raw flash with the app image overlaid | no match |
-| the same, with the VM/BTIF/USR areas zeroed first | byte-identical library |
+| 16-byte chunks of the RAM library found in the app image | **32 / 32** |
+| where | `0x01C00000` = XIP `0x02090AA0`, contiguous |
 
-So it is neither a plain nor a scrambled copy of any flash window we hold, and it does not come
-from the vendor config areas. It executes without a decode error for 179 s, so it is real code,
-not garbage - it is materialised by the firmware itself.
+So `RAM[x] = image[0x90AA0 + x]`: the firmware copies a block of its own code into RAM and runs
+it there (as the stock firmware does with its DSP library).
+
+Watching the fill at bus level logs nothing (`FM1_RAMW_TRACE`) because the block runner writes
+RAM inline; the fingerprint above is what settles it.
 
 `FM1_WATCH_PC` snapshots registers at a chosen pc. At the faulting `0x01C00E60`:
 
@@ -183,13 +185,38 @@ not garbage - it is materialised by the firmware itself.
 watch pc hit: r0..r4=0x00000000 0x01c13654 0x00000000 0x00000080 0x01c13644 sp=0x01c2e7d0
 ```
 
-`r0` is the NULL being dereferenced, and it comes out of a global structure at `0x01C136xx`, next
-to the firmware's own boot log string `flash_powerup_ok`:
+`r0` is the NULL being dereferenced. Running step-accurate (`FM1_NO_RAM_BLOCKS=1`) puts the
+fault in flash code instead, one instruction before the event dispatch, so the NULL is not a
+JIT artifact:
+
+```
+FM1_NO_RAM_BLOCKS=1 FM1_NULL_TRACE=1
+null-page read at 0x0004 ... pc=0x02086f40
+null-page read at 0x0000 ... pc=0x02086f40
+time 1250 ms, 2672 interrupts, 0 audio halves
+```
+
+`0x02086f32..0x02086f3a` is `call 0x0206ccf8` in a loop (the task's receive), then
+`0x02086f3e` takes the event word and `tbh`-dispatches it - the same shape as the stock V17
+crash, and the NULL is inside that receive, i.e. the queue it works on is NULL.
+
+The globals it reads sit next to the firmware's own boot log string `flash_powerup_ok`:
 
 ```
 0x01c13620 73616c66 6f705f68 75726577 6b6f5f70   flash_powerup_ok
 0x01c13640 00000000 00000000 00000000 00000000   (the globals are all zero)
 0x01c13650 00000000 00000000 00000001 00024fa4
+```
+
+## SDRAM window (2026-12-14)
+
+`0x01F00000` is already modelled: `SRAM2_BASE = 0x01f00000`, a 256 KB `Ram`. Widening it to the
+whole 1 MiB up to the XIP base (`FM1_SRAM2_KB=1024`) changes nothing on the real image: the
+reboot still lands at 292 ms with the identical fault and stack, and `audio_halves=0`:
+
+```
+== sram2 = 256KB    reset 1 at 292 ms ... audio_halves=0 audio_captures=0 lcd_frames=62
+== sram2 = 1024KB   reset 1 at 292 ms ... audio_halves=0 audio_captures=0 lcd_frames=62
 ```
 
 ## Blocked on
