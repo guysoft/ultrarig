@@ -28,6 +28,7 @@ fn probe(stock_path: &str, app_path: &str) -> Result<(), String> {
         &Options {
             sfc: true,
             jit: true,
+            skip_idle: false,
             mhz: 396,
             ..Options::default()
         },
