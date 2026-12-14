@@ -152,7 +152,7 @@ index 277d578..bd72fc3 100644
          }
      }
 diff --git a/crates/fm1-soc/src/lib.rs b/crates/fm1-soc/src/lib.rs
-index bbccae2..2989117 100644
+index bbccae2..c0c4a1a 100644
 --- a/crates/fm1-soc/src/lib.rs
 +++ b/crates/fm1-soc/src/lib.rs
 @@ -238,6 +238,9 @@ pub enum Board {
@@ -200,7 +200,30 @@ index bbccae2..2989117 100644
  pub struct Soc {
      pub board: Board,
      /// The FM-1's flash part (its JEDEC id; `set_flash_part`): the stock Puya unless asked.
-@@ -531,7 +555,17 @@ impl Soc {
+@@ -260,6 +284,16 @@ pub struct Soc {
+     /// The BT baseband's window base (0x2FC44), as the firmware set it.
+     bt_window: u32,
+     pub xip: Vec<u8>,
++    /// The RF die's baseband port (0x3101C) and its 256-byte register file. The M-VAVE/JieLi radio
++    /// start-up talks to the BT controller through it: the command word is
++    /// `0x80000 | read << 16 | reg << 8 | data`, then the same word with bit 17 set starts it, and
++    /// the transaction is done when bit 17 reads back clear (`docs/BLE-HW-FACTS.md` 5.2, as
++    /// `vibe/mvave/.../optimist_ble/hal/fm1_ble_rf.h` programs it). Here it completes at once and
++    /// reads return the register file.
++    pub bbp: u32,
++    pub bbp_regs: [u8; 256],
++    /// The RF die's SPI port: CTL 0x14028 (busy [22:20]), DATA 0x1402C, WAIT 0x14034.
++    pub rfspi: [u32; 4],
+     pub ram: Ram,
+     pub lcd: Lcd,
+     /// SPI0 + the external NOR flash (1 MiB; `--flash` image loaded at 0).
+@@ -528,10 +562,23 @@ impl Soc {
+             board: Board::Fm1,
+             flash_part: spiflash::FlashPart::P25q80,
+             bt_window: BT_WINDOW_BASE,
++            bbp: 0,
++            bbp_regs: [0; 256],
++            rfspi: [0; 4],
              xip,
              ram: Ram::new(ram_size),
              ovl: Ram::new(512 * 1024),
@@ -219,7 +242,7 @@ index bbccae2..2989117 100644
              lcd: Lcd::new(),
              flash: SpiFlash::new(),
              console: Vec::new(),
-@@ -821,6 +855,24 @@ impl Soc {
+@@ -821,6 +868,24 @@ impl Soc {
              self.refill.half(adr, &half);
              self.refill.buf = half;
          }
@@ -244,7 +267,7 @@ index bbccae2..2989117 100644
      }
  
      /// A USB cable to a host (usb.rs): the SIE answers, and a frame every millisecond.
-@@ -876,6 +928,24 @@ impl Soc {
+@@ -876,6 +941,24 @@ impl Soc {
      }
  
      fn log_unknown(&mut self, addr: u32, width: u8, is_write: bool, value: u32) {
@@ -269,7 +292,7 @@ index bbccae2..2989117 100644
          self.unknown_log.push(UnknownAccess {
              addr,
              width,
-@@ -952,6 +1022,9 @@ impl Soc {
+@@ -952,6 +1035,9 @@ impl Soc {
      /// report reads both); fm1-emu did not have them, so code that trips one on an FM-1 (a probe
      /// run from RAM outside the PC limits, 2026-10-24) ran on here.
      pub fn guard_trip(&mut self, bit: u32) {
@@ -279,7 +302,7 @@ index bbccae2..2989117 100644
          self.dbg_cause |= 1 << bit;
          if bit == 12 {
              // once per acknowledgement (`pc_guard_spent`)
-@@ -1073,6 +1146,10 @@ impl Soc {
+@@ -1073,6 +1159,10 @@ impl Soc {
      /// IOMAP_CON1 bit 4 picks pin group A), or None: the SMK-37's pad LEDs (group B).
      fn lcd_dc(&mut self) -> Option<bool> {
          match self.board {
@@ -290,7 +313,7 @@ index bbccae2..2989117 100644
              Board::Fm1 => Some(self.sfr_get(0x50080) & 0x100 != 0),
              Board::Smk37 => (self.sfr_get(0x51020) & 0x10 == 0).then(|| self.sfr_get(0x50040) & 0x20 != 0),
          }
-@@ -1350,6 +1427,25 @@ impl Bus for Soc {
+@@ -1350,6 +1440,25 @@ impl Bus for Soc {
              return self.ram.write32((o & !3) as u32, value);
          }
          if o as u64 + 4 <= self.ram.len() as u64 {
@@ -316,7 +339,7 @@ index bbccae2..2989117 100644
              return self.ram.write32(o as u32, value);
          }
          self.write32_slow(addr, value)
-@@ -1391,13 +1487,38 @@ impl Soc {
+@@ -1391,13 +1500,38 @@ impl Soc {
              Region::Usb if (usb::USB_LO..=usb::USB_HI).contains(&addr) => self.usb.read(addr, self.periph.cycles),
              // (the second USB PHY ready: bit 4 of its control word, once it is powered up)
              Region::Usb if addr == 0x16800 => self.sfr_get(addr) | 0x10,
@@ -356,7 +379,7 @@ index bbccae2..2989117 100644
                  let v = self.sfr_get(addr);
                  if addr == 0x11978 { (v & !0xff00) | 0x4_0000 | 0x8000 | 0x20 } else { v }
              }
-@@ -1429,6 +1550,13 @@ impl Soc {
+@@ -1429,6 +1563,13 @@ impl Soc {
              // SPI2: transfers finish at once (CON bit 15 reads done)
              Region::Spi2 => self.sfr_get(addr) | if addr == 0x11e00 { 0x8000 } else { 0 },
              Region::Spi1 => {
@@ -370,7 +393,32 @@ index bbccae2..2989117 100644
                  if addr == 0x11d00 {
                      // CON: transfer-done, once the bytes have gone out (the FM-1 without `lcd_timed`:
                      // always, so polls finish)
-@@ -1464,6 +1592,12 @@ impl Soc {
+@@ -1460,10 +1601,37 @@ impl Soc {
+             Region::HwEq => self.hweq.read(addr, self.unit_clock()),
+             Region::HwSrc => self.hwsrc.read(addr, self.unit_clock()),
+             Region::Unknown => {
++                // the radio: the BT controller's port and the RF die's SPI port complete their
++                // transactions at once (see the fields' comments)
++                match addr {
++                    0x3101c => {
++                        let v = self.bbp & !0xffff | self.bbp_regs[((self.bbp >> 8) & 0xff) as usize] as u32;
++                        if let Some(cap) = std::env::var("FM1_BBP_TRACE").ok().and_then(|v| v.parse::<u32>().ok()) {
++                            use std::sync::atomic::{AtomicU32, Ordering};
++                            static N: AtomicU32 = AtomicU32::new(0);
++                            let from = std::env::var("FM1_TRACE_FROM_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
++                            if self.periph.ms() >= from && N.fetch_add(1, Ordering::Relaxed) < cap {
++                                eprintln!("bbp read reg {:#04x} -> {v:#010x} at {} ms", (self.bbp >> 8) & 0xff, self.periph.ms());
++                            }
++                        }
++                        return v;
++                    }
++                    0x14028 => return self.rfspi[0] & !(7 << 20),
++                    0x1402c => return self.rfspi[1],
++                    0x14030 => return self.rfspi[2],
++                    0x14034 => return self.rfspi[3],
++                    _ => {}
++                }
+                 if addr < NULL_PAGE {
                      self.bus_invalid(4); // a read of the NULL page (DBG_MSG bit 4, AXI read)
                  }
                  self.log_unknown(addr, 4, false, 0);
@@ -383,7 +431,7 @@ index bbccae2..2989117 100644
                  0
              }
          }
-@@ -1491,7 +1625,25 @@ impl Soc {
+@@ -1491,7 +1659,25 @@ impl Soc {
      fn write32_slow(&mut self, addr: u32, value: u32) {
          match self.region(addr) {
              Region::Xip | Region::XipFlash => self.log_unknown(addr, 4, true, value), // flash writes go via the ROM
@@ -410,7 +458,7 @@ index bbccae2..2989117 100644
              Region::Ovl => self.ovl.write32_end(addr - OVL_BASE, value),
              Region::Sram2 => self.sram2.write32_end(addr - SRAM2_BASE, value),
              Region::Irqc => {
-@@ -1518,6 +1670,15 @@ impl Soc {
+@@ -1518,6 +1704,15 @@ impl Soc {
                  }
              }
              Region::Gpio => {
@@ -426,7 +474,7 @@ index bbccae2..2989117 100644
                  if let Some(h) = self.gpio_writes.as_mut() {
                      *h.entry(addr).or_insert(0) += 1;
                  }
-@@ -1557,6 +1718,14 @@ impl Soc {
+@@ -1557,6 +1752,14 @@ impl Soc {
                  }
              }
              Region::Clk => {
@@ -441,7 +489,7 @@ index bbccae2..2989117 100644
                  if addr == 0x10008 && value & 8 != 0 && self.sfr_get(addr) & 8 == 0 && !self.cpu1_released_once {
                      // (once, as C1_CON's: set again later, with core 1 running, nothing would take
                      // the latch, and the runner would stop cpu0 after every block call)
-@@ -1581,7 +1750,23 @@ impl Soc {
+@@ -1581,7 +1784,23 @@ impl Soc {
                      self.sfr_set(addr, value);
                  }
              }
@@ -466,6 +514,56 @@ index bbccae2..2989117 100644
              Region::Spi2 => self.spi2_write(addr, value),
              // the CRC-16 unit (chip_crc16): [+4] = the register (the SDK seeds it with 0),
              // each write to [+0] feeds one byte through CRC-16/CCITT (0x1021, MSB first).
+@@ -1658,6 +1877,49 @@ impl Soc {
+                 self.hwsrc = u;
+             }
+             Region::Unknown => {
++                match addr {
++                    0x3101c => {
++                        if let Some(cap) = std::env::var("FM1_BBP_TRACE").ok().and_then(|v| v.parse::<u32>().ok()) {
++                            use std::sync::atomic::{AtomicU32, Ordering};
++                            static N: AtomicU32 = AtomicU32::new(0);
++                            if N.fetch_add(1, Ordering::Relaxed) < cap {
++                                eprintln!("bbp write {value:#010x} at {} ms", self.periph.ms());
++                            }
++                        }
++                        // bit 17 starts the transaction; it reads back clear once done, and a read
++                        // transaction (bit 16) leaves the register's byte in [7:0]
++                        if value & 1 << 17 != 0 {
++                            let reg = ((value >> 8) & 0xff) as usize;
++                            let v = if value & 1 << 16 != 0 {
++                                (value & !0x1ffff) | self.bbp_regs[reg] as u32
++                            } else {
++                                self.bbp_regs[reg] = (value & 0xff) as u8;
++                                value & !(1 << 17)
++                            };
++                            self.bbp = v;
++                        } else {
++                            self.bbp = value;
++                        }
++                        return;
++                    }
++                    0x14028 => {
++                        self.rfspi[0] = value & !(7 << 20);
++                        return;
++                    }
++                    0x1402c => {
++                        self.rfspi[1] = value;
++                        return;
++                    }
++                    0x14030 => {
++                        self.rfspi[2] = value;
++                        return;
++                    }
++                    0x14034 => {
++                        self.rfspi[3] = value;
++                        return;
++                    }
++                    _ => {}
++                }
+                 if addr < NULL_PAGE {
+                     self.bus_invalid(5); // a write to the NULL page (DBG_MSG bit 5, AXI write)
+                 }
 diff --git a/crates/fm1-soc/src/machine.rs b/crates/fm1-soc/src/machine.rs
 index eb785df..a1e6417 100644
 --- a/crates/fm1-soc/src/machine.rs

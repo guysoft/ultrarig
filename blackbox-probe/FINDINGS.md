@@ -328,6 +328,34 @@ fm1_ble_rf.h` documents the protocol locally: 0x14028 is `[22:20] busy, 0x10000 
 command`, and a BBP transaction on 0x3101C is `0x5B0000 | command << 8 | address`, with the LUT
 values the stock firmware expects in `ble_rf_tables_v15.h`.
 
+## RF-die / BBP model: the firmware boots (2026-12-14, ninth pass)
+
+Modelled from the protocol documented in
+`vibe/mvave/firmware/third_party/optimist_ble/hal/fm1_ble_rf.h`:
+
+| Register | Model |
+|---|---|
+| `0x3101C` BBP port | command `0x80000 \| read << 16 \| reg << 8 \| data`; a write with bit 17 starts it and reads back clear, a read transaction leaves the register's byte in `[7:0]`; a 256-byte register file behind it |
+| `0x14028` RF SPI CTL | stored, busy `[22:20]` always clear, `0x10000 \| addr << 8 \| cmd` accepted |
+| `0x1402C` / `0x14030` / `0x14034` | data and wait registers stored |
+
+Effect on the real image:
+
+| | before | after |
+|---|---|---|
+| chip resets | 1 (safe mode) | **0** |
+| NULL dereference | yes, twice | **none** |
+| `lcd_frames` | 62 | **127** |
+| screen | `SAFE MODE / Send a report from the app` | **the UltraRig splash** (`BLACKBOK…` + `ULTRARIG` logo) |
+| `audio_halves` / `audio_captures` | 0 / 0 | 0 / 0 |
+
+All 168 `fm1-soc` tests still pass.
+
+So the safe-mode reboot is gone and the firmware runs its own boot. It then idles on the splash:
+the step-accurate pc histogram puts almost all of the time in the calibrated delay loop at
+`0x02090344..0x02090348` (`r0 = 4000000 / clk * -1000`, spun down) plus the P33 helper - i.e. the
+Bluetooth supervisor's `sleep(6000)` cycle - and no ALNK register is written yet.
+
 ## Blocked on
 
 The firmware needs the factory contents of VM/BTIF/USR that only a real unit or M-VAVE's image
