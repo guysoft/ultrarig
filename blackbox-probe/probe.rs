@@ -235,6 +235,12 @@ fn probe(stock_path: &str, app_path: &str, steps: u64) -> Result<(), String> {
         fs::write(&out, &soc.flash.mem).map_err(|e| format!("{out}: {e}"))?;
         eprintln!("flash written to {out}");
     }
+    if let Ok(log) = fm1_soc::CALL_LOG.lock() {
+        for (pc, r0, r1, r2, ra) in log.iter().take(40) {
+            eprintln!("call {pc:#010x} from {ra:#010x} r0={r0:#010x} r1={r1:#010x} r2={r2:#010x}");
+        }
+        eprintln!("call log entries: {}", log.len());
+    }
     if fm1_soc::WATCH_HIT.load(std::sync::atomic::Ordering::Relaxed) {
         let r: Vec<String> = (0..6)
             .map(|i| {

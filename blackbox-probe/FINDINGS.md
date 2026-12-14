@@ -219,6 +219,37 @@ reboot still lands at 292 ms with the identical fault and stack, and `audio_halv
 == sram2 = 1024KB   reset 1 at 292 ms ... audio_halves=0 audio_captures=0 lcd_frames=62
 ```
 
+## The receive path, call by call (2026-12-14, sixth pass)
+
+`--break-pc 0x0206be52` in the step-accurate front end logs every receive, with its arguments:
+
+```
+break c0 pc=0x0206be52 [448400]     rets=0x0206bf5c r0=0x01c3253c ...      (boot, both cores)
+break c0 pc=0x0206be52 [439852802]  rets=0x0206ccfe r0=0x01c54764 r1=0x0000000c r2=0x000005d6
+break c0 pc=0x0206be52 [439854660]  rets=0x0206ccfe r0=0x01c54764 r1=0x00000000 r2=0x02070342
+break c0 pc=0x0206be52 [439922500]  rets=0x0206ccfe r0=0x01c57dfc r1=0x01c13654 r3=0x00000080
+```
+
+`r0` is a stack buffer each time - never NULL - and the last call (the one that ends in the
+reboot) passes `r1 = 0x01C13654`, a global that reads **zero**. Tracing that call instruction by
+instruction shows the chain ending in `0x01C00EDA` (= image `0x0209197A`) → `call 0x020918CE`,
+which is `[0x01C13654 + cnum*4] += 1`: a per-core lock counter over that same zero global, and no
+pointer dereference anywhere in the traced window.
+
+Two conclusions from that:
+
+1. the queue is not a NULL pointer - a *zero-initialised global* is what the receive works on;
+2. the caller proceeds with whatever the receive leaves in the buffer instead of blocking, which is
+   what a working RTOS message wait would do. The 0xFF event type the dispatcher rejects
+   (`type - 0x4001 > 6`) is then uninitialised stack, not a posted message.
+
+That points at the emulator's **task-blocking / context-switch behaviour** rather than at missing
+flash data: a task that should sleep on an empty queue returns immediately here.
+
+Also fixed while here: the debug pc/sp snapshots were shared between the two cores, so every
+report mixed core 0 and core 1. `LAST_PC1`/`pc1=` now separate them (`pc0=0x02086f40
+pc1=0x0200772a`).
+
 ## Blocked on
 
 The firmware needs the factory contents of VM/BTIF/USR that only a real unit or M-VAVE's image
