@@ -27,11 +27,27 @@ fn probe(stock_path: &str, app_path: &str) -> Result<(), String> {
         stock,
         &Options {
             sfc: true,
+            jit: true,
             mhz: 396,
             ..Options::default()
         },
     );
-    let run = machine.run(100_000_000);
+    // Run in slices so each requested reset reports where it came from.
+    let mut resets = 0;
+    for _ in 0..40 {
+        let run = machine.run(5_000_000);
+        if machine.soc.resets != resets {
+            resets = machine.soc.resets;
+            eprintln!(
+                "reset {resets} at {} ms, pc={:#010x}",
+                machine.soc.periph.ms(),
+                machine.cpu.pc
+            );
+        }
+        if run.is_err() {
+            break;
+        }
+    }
     let soc = &machine.soc;
     eprintln!(
         "time_ms={} cpu0={:#010x} cpu1={:?} resets={} audio_halves={} lcd_frames={}",
@@ -67,7 +83,37 @@ fn probe(stock_path: &str, app_path: &str) -> Result<(), String> {
             if is_write { "write" } else { "read" }
         );
     }
-    run?;
+    // A firmware log or panic record, if the guest left one in RAM.
+    let mut seen = std::collections::BTreeSet::new();
+    let ram: Vec<u8> = (0..soc.ram.len() as u32)
+        .map(|i| soc.ram.read8(i))
+        .collect();
+    let mut run = String::new();
+    let mut at = 0usize;
+    let mut found = Vec::new();
+    for (i, &b) in ram.iter().enumerate() {
+        if (0x20..0x7f).contains(&b) {
+            if run.is_empty() {
+                at = i;
+            }
+            run.push(b as char);
+        } else {
+            if run.len() >= 10 && seen.insert(run.clone()) {
+                found.push((at, run.clone()));
+            }
+            run.clear();
+        }
+    }
+    for (at, text) in found
+        .iter()
+        .rev()
+        .take(25)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        eprintln!("ram {at:#08x}: {text:?}");
+    }
     if soc.resets != 0 || soc.periph.audio_halves == 0 {
         return Err("did not reach stable audio processing".into());
     }
