@@ -16,11 +16,23 @@ fn run(machine: &mut Machine, steps: u64) {
     let mut done = 0;
     let mut samples: BTreeMap<u32, usize> = BTreeMap::new();
     let mut dumped = false;
+    let mut shot = 0u64;
     while done < steps {
         let slice = (steps - done).min(10_000);
         let run = machine.run(slice as u32);
         done += slice;
         *samples.entry(machine.cpu.pc).or_insert(0) += 1;
+        if let Ok(every) = env::var("FM1_LCD_EVERY") {
+            if let Ok(every) = every.parse::<u64>() {
+                let now = machine.soc.periph.ms();
+                if now / every > shot {
+                    shot = now / every;
+                    let path = format!("work/lcd_{:05}ms.bmp", now);
+                    let _ =
+                        fm1_soc::write_bmp(&path, &machine.soc.lcd.fb, machine.soc.lcd.inverted);
+                }
+            }
+        }
         if machine.soc.resets != resets {
             resets = machine.soc.resets;
             eprintln!(
@@ -70,6 +82,20 @@ fn probe(stock_path: &str, app_path: &str, steps: u64) -> Result<(), String> {
     // pairing area and the preset area carry factory contents, here they are erased (0xFF).
     stock.flash = full_flash(&raw_flash(&package)?, stock.flash.len());
     stock.flash[XIP_FLASH_OFFSET..XIP_FLASH_OFFSET + app.len()].copy_from_slice(&app);
+    // The package carries no data above the protected image; a pedal's VM config, BT pairing
+    // area and preset area hold factory contents. FM1_FILL_ABOVE=zero|ff rewrites from
+    // FM1_FILL_FROM (default 0xA3000) so the app's first-run paths can be explored.
+    if let Ok(fill) = env::var("FM1_FILL_ABOVE") {
+        let byte = if fill == "zero" { 0x00 } else { 0xff };
+        let from: usize = env::var("FM1_FILL_FROM")
+            .ok()
+            .and_then(|v| usize::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0xa3000);
+        for b in &mut stock.flash[from..] {
+            *b = byte;
+        }
+    }
+    stock.flash[XIP_FLASH_OFFSET..XIP_FLASH_OFFSET + app.len()].copy_from_slice(&app);
     // The XIP window shows the app area unscrambled (the SFC decrypts it on the fly).
     let key = flash_key(&stock.flash).unwrap_or(0);
     let mut plain = app.clone();
@@ -86,12 +112,12 @@ fn probe(stock_path: &str, app_path: &str, steps: u64) -> Result<(), String> {
     let mut machine = Machine::from_stock(
         stock,
         &Options {
-            jit: true,
+            jit: env::var("FM1_JIT").map(|v| v != "0").unwrap_or(true),
             ram_size: env::var("FM1_RAM")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1 << 20),
-            skip_idle: true,
+            skip_idle: env::var("FM1_SKIP_IDLE").map(|v| v != "0").unwrap_or(true),
             mhz: 396,
             ..Options::default()
         },
@@ -126,6 +152,38 @@ fn probe(stock_path: &str, app_path: &str, steps: u64) -> Result<(), String> {
         soc.periph.audio_halves,
         soc.lcd.frames,
     );
+    if let Ok(spec) = env::var("FM1_DUMP") {
+        let (a, n) = spec.split_once(':').ok_or("FM1_DUMP wants addr:len")?;
+        let a = u32::from_str_radix(a.trim_start_matches("0x"), 16).map_err(|e| e.to_string())?;
+        let n: u32 = usize::from_str_radix(n.trim_start_matches("0x"), 16)
+            .map_err(|e| e.to_string())? as u32;
+        let mut o = 0;
+        while o < n {
+            let words: Vec<String> = (0..4)
+                .map(|k| {
+                    format!(
+                        "{:08x}",
+                        soc.ram
+                            .read32(a.wrapping_sub(0x01c0_0000).wrapping_add(o + 4 * k))
+                    )
+                })
+                .collect();
+            let text: String = (0..16)
+                .map(|k| {
+                    let b = soc
+                        .ram
+                        .read8(a.wrapping_sub(0x01c0_0000).wrapping_add(o + k) as u32);
+                    if (0x20..0x7f).contains(&b) {
+                        b as char
+                    } else {
+                        '.'
+                    }
+                })
+                .collect();
+            eprintln!("{:#010x} {} {text}", a + o, words.join(" "));
+            o += 16;
+        }
+    }
     if let Ok(out) = env::var("FM1_LCD_BMP") {
         fm1_soc::write_bmp(&out, &soc.lcd.fb, soc.lcd.inverted)
             .map_err(|e| format!("{out}: {e}"))?;

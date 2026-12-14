@@ -65,12 +65,47 @@ These ratios are flattering: the app spends them idling in calibrated delay loop
 (two cores at 396 MHz, NAM A2 inference plus effects) is still unmeasured. For scale, the
 emulator's published wasm figure for the FM-1 - one core at 240 MHz - is 0.53-1.62x real time.
 
-## What is needed to go further
+## What is missing (2026-12-14, second pass)
 
-1. A working black box for the emulator: I2S codec (PA4-PA7 clocks, DAT0 out, DAT1 in,
-   amp on PA9), the ADC ladder on channel 9, the panel LEDs and the display controller's ID
-   and init sequence. None of these are documented publicly; the closest written sources are
-   `isod89/openpocket`'s handbook (board facts, "external ADC/DAC") and the GPL
-   `guysoft/disposition-mvave-blackbox-pedal` firmware, which drives ALNK0 full duplex.
-2. A reason the audio task stays blocked. Without the firmware's own diagnostics this is
-   guesswork; the app prints nothing to UART, the debug box or RAM.
+The display now works. The Black Box panel takes **D/C on PB5** (low = command, high = data),
+not the FM-1's PC8, and `Board::Blackbox` in `patches/` adds that. With it the panel decodes the
+stock ST77xx init (`01 11 2a ... 2b ... b2 0c ... e0/e1 gamma`) instead of treating every byte
+as a command:
+
+| Run | `lcd_frames` | framebuffer |
+|---|---|---|
+| PC8 (FM-1 pin) | 6 | all black |
+| PB5 (`Board::Blackbox`) | 62 | full 240x240 frame |
+
+The frame it draws is:
+
+```
+SAFE MODE
+Send a report from the app
+```
+
+So the firmware is not stuck in boot: it **crashes and reboots into safe mode**. `FM1_NULL_TRACE`
+catches the reboot: a deliberate NULL read (`0x0004` then `0x0000`), the AXI-read guard
+(`DBG_EN=0x3f0030`), CPU exception 1, and the P33 reset. The stack at that moment holds a
+message word of `0x0000ff00` (event type `0xFF`) - the same shape as the stock V17 crash - and
+a return address of `0x0206beb4` just after `call 0x01c00efa` into the RAM DSP library.
+
+Filling the areas the update package leaves erased (`0xA3000` up: VM config, BTIF pairing, USR
+presets) with zeros moves the first reboot from 292 ms to 149 s, so the `0xFF` event comes from
+flash-resident data the pedal has and the package does not. Audio still never starts either way.
+
+## Blocked on
+
+The firmware needs the factory contents of VM/BTIF/USR that only a real unit or M-VAVE's image
+has. Everything else this pass ruled out:
+
+| Hypothesis | Test | Result |
+|---|---|---|
+| Idle-loop skipping causes it | `FM1_SKIP_IDLE=0/1` | same crash |
+| The JIT miscompiles | `FM1_JIT=0`, `FM1_NO_RAM_BLOCKS=1` | same crash |
+| Needs more RAM | `FM1_RAM=2 MiB/4 MiB` | 2 MiB same, 4 MiB breaks the loader |
+| A held footswitch | `FM1_ADC_CH9=0/1023` | no change |
+| USB host missing | emulated controller plugged | no change |
+| Low battery | `FM1_ADC_CH8=600` | no change |
+| Clock lock bit | `FM1_CLK08=...` | 0x8/0xffffffff wedge the core-1 release |
+

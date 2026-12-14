@@ -1,5 +1,5 @@
 diff --git a/crates/fm1-emu/src/main.rs b/crates/fm1-emu/src/main.rs
-index 6fe331f..b8ff8e6 100644
+index 6fe331f..75a957c 100644
 --- a/crates/fm1-emu/src/main.rs
 +++ b/crates/fm1-emu/src/main.rs
 @@ -66,6 +66,10 @@ struct Args {
@@ -78,7 +78,7 @@ index 6fe331f..b8ff8e6 100644
              soc.chip_reset(&mut cpus[0]);
              cpus.truncate(1);
              cpu1_started = false;
-@@ -572,6 +618,16 @@ fn main() -> ExitCode {
+@@ -572,11 +618,22 @@ fn main() -> ExitCode {
                      for (pc, name, sp) in &tail {
                          println!("    {pc:#010x} sp={sp:#010x} {name}");
                      }
@@ -95,7 +95,13 @@ index 6fe331f..b8ff8e6 100644
                  }
              }
              if total_steps > 0 && total_steps % dump_every == 0 {
-@@ -959,6 +1015,8 @@ fn parse_args() -> Option<Args> {
+                 let _ = fm1_soc::write_bmp("work/lcd.bmp", &soc.lcd.fb, soc.lcd.inverted);
+             }
++            fm1_soc::LAST_PC.store(cpu.pc, std::sync::atomic::Ordering::Relaxed);
+             let last_pc = cpu.pc;
+             let tail_name = soc_instruction_name(&soc, last_pc).unwrap_or("?");
+             if let Some((a, b)) = trace_range {
+@@ -959,6 +1016,8 @@ fn parse_args() -> Option<Args> {
          bin: String::new(),
          flash: None,
          raw_flash: None,
@@ -104,7 +110,7 @@ index 6fe331f..b8ff8e6 100644
          fwsc: None,
          syx: None,
          entry: XIP_BASE, // reset vector; the CRT sets sp/ssp and copies .data
-@@ -1003,6 +1061,14 @@ fn parse_args() -> Option<Args> {
+@@ -1003,6 +1062,14 @@ fn parse_args() -> Option<Args> {
                  args.raw_flash = Some(a.get(i + 1)?.clone());
                  i += 2;
              }
@@ -119,24 +125,88 @@ index 6fe331f..b8ff8e6 100644
              "--flash" => {
                  args.flash = Some(a.get(i + 1)?.clone());
                  i += 2;
+@@ -1119,7 +1186,7 @@ fn parse_key_script(item: &str, board: fm1_soc::Board) -> Option<Vec<(u64, fm1_s
+     // the FM-1's keys of the same names)
+     let id = match board {
+         fm1_soc::Board::Smk37 => fm1_soc::smk::key_id(what),
+-        fm1_soc::Board::Fm1 => fm1_soc::periph::key_id(what),
++        fm1_soc::Board::Fm1 | fm1_soc::Board::Blackbox => fm1_soc::periph::key_id(what),
+     }?;
+     let up = t1.unwrap_or(t0 + 150);
+     Some(vec![(t0, Action::Key { id, down: true }), (up, Action::Key { id, down: false })])
+diff --git a/crates/fm1-soc/src/fwsc.rs b/crates/fm1-soc/src/fwsc.rs
+index 277d578..bd72fc3 100644
+--- a/crates/fm1-soc/src/fwsc.rs
++++ b/crates/fm1-soc/src/fwsc.rs
+@@ -437,7 +437,7 @@ impl UsrLayout {
+ 
+     pub fn of(board: crate::Board) -> UsrLayout {
+         match board {
+-            crate::Board::Fm1 => UsrLayout::FM1,
++            crate::Board::Fm1 | crate::Board::Blackbox => UsrLayout::FM1,
+             crate::Board::Smk37 => UsrLayout::SMK37,
+         }
+     }
 diff --git a/crates/fm1-soc/src/lib.rs b/crates/fm1-soc/src/lib.rs
-index bbccae2..e912549 100644
+index bbccae2..3dede20 100644
 --- a/crates/fm1-soc/src/lib.rs
 +++ b/crates/fm1-soc/src/lib.rs
-@@ -876,6 +876,12 @@ impl Soc {
+@@ -238,6 +238,9 @@ pub enum Board {
+     #[default]
+     Fm1,
+     Smk37,
++    /// M-VAVE Black Box / Tank-G family: same chip, SPI1 display whose D/C is PB1, and the
++    /// audio on ALNK0 full duplex. (Bring-up: display and audio only.)
++    Blackbox,
+ }
+ 
+ impl Board {
+@@ -246,6 +249,8 @@ impl Board {
+         let u = id.to_ascii_uppercase();
+         if ["SMK", "MKE", "STARRYKEY"].iter().any(|p| u.starts_with(p)) {
+             Board::Smk37
++        } else if u.starts_with("BLACKBOX") || u.starts_with("BLACK BOX") || u.starts_with("TANK") {
++            Board::Blackbox
+         } else {
+             Board::Fm1
+         }
+@@ -253,6 +258,11 @@ impl Board {
+ }
+ 
+ /// The SoC bus: XIP flash + data RAM + modeled peripherals + a logged stub.
++/// The last pc a front end stepped (a debug aid: `log_unknown` reports it for NULL-page reads).
++pub static LAST_PC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++/// The last sp a front end stepped (with `LAST_PC`, for a stack walk from `log_unknown`).
++pub static LAST_SP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++
+ pub struct Soc {
+     pub board: Board,
+     /// The FM-1's flash part (its JEDEC id; `set_flash_part`): the stock Puya unless asked.
+@@ -876,6 +886,23 @@ impl Soc {
      }
  
      fn log_unknown(&mut self, addr: u32, width: u8, is_write: bool, value: u32) {
 +        if addr < NULL_PAGE && std::env::var_os("FM1_NULL_TRACE").is_some() {
++            let pc = LAST_PC.load(std::sync::atomic::Ordering::Relaxed);
++            let sp = LAST_SP.load(std::sync::atomic::Ordering::Relaxed);
 +            eprintln!(
-+                "null-page {} at {addr:#06x} width {width} value {value:#x}",
++                "null-page {} at {addr:#06x} width {width} value {value:#x} pc={pc:#010x} sp={sp:#010x}",
 +                if is_write { "write" } else { "read" }
 +            );
++            let base = RAM_BASE;
++            let words: Vec<String> = (0..24u32)
++                .map(|k| {
++                    let a = sp.wrapping_add(4 * k).wrapping_sub(base);
++                    let v = if (a as usize) + 4 <= self.ram.len() { self.ram.read32(a) } else { 0 };
++                    format!("{v:08x}")
++                })
++                .collect();
++            eprintln!("  stack: {}", words.join(" "));
 +        }
          self.unknown_log.push(UnknownAccess {
              addr,
              width,
-@@ -952,6 +958,9 @@ impl Soc {
+@@ -952,6 +979,9 @@ impl Soc {
      /// report reads both); fm1-emu did not have them, so code that trips one on an FM-1 (a probe
      /// run from RAM outside the PC limits, 2026-10-24) ran on here.
      pub fn guard_trip(&mut self, bit: u32) {
@@ -146,20 +216,40 @@ index bbccae2..e912549 100644
          self.dbg_cause |= 1 << bit;
          if bit == 12 {
              // once per acknowledgement (`pc_guard_spent`)
-@@ -1391,13 +1400,29 @@ impl Soc {
+@@ -1073,6 +1103,10 @@ impl Soc {
+     /// IOMAP_CON1 bit 4 picks pin group A), or None: the SMK-37's pad LEDs (group B).
+     fn lcd_dc(&mut self) -> Option<bool> {
+         match self.board {
++            // (the Black Box's panel takes D/C on PB5: low for a command, high for data, as its
++            // stock app drives it; PC8 is the button lights' shift register data line, PB1 the
++            // panel's reset pulse)
++            Board::Blackbox => Some(self.sfr_get(0x50040) & 0x20 != 0),
+             Board::Fm1 => Some(self.sfr_get(0x50080) & 0x100 != 0),
+             Board::Smk37 => (self.sfr_get(0x51020) & 0x10 == 0).then(|| self.sfr_get(0x50040) & 0x20 != 0),
+         }
+@@ -1391,13 +1425,38 @@ impl Soc {
              Region::Usb if (usb::USB_LO..=usb::USB_HI).contains(&addr) => self.usb.read(addr, self.periph.cycles),
              // (the second USB PHY ready: bit 4 of its control word, once it is powered up)
              Region::Usb if addr == 0x16800 => self.sfr_get(addr) | 0x10,
 -            Region::Iomap | Region::Usb | Region::Clk => self.sfr_get(addr),
 +            Region::Iomap | Region::Usb | Region::Clk => {
-+                if let Some(cap) = std::env::var("FM1_READ_TRACE").ok().and_then(|v| v.parse::<u32>().ok()) {
-+                    use std::sync::atomic::{AtomicU32, Ordering};
-+                    static N: AtomicU32 = AtomicU32::new(0);
-+                    if (0x10000..0x10100).contains(&addr) && N.fetch_add(1, Ordering::Relaxed) < cap {
-+                        eprintln!("clk read {addr:#07x}");
++                let mut v = self.sfr_get(addr);
++                if let Ok(o) = std::env::var("FM1_CLK08") {
++                    if addr == 0x10008 {
++                        if let Ok(o) = u32::from_str_radix(o.trim_start_matches("0x"), 16) {
++                            v |= o;
++                        }
 +                    }
 +                }
-+                self.sfr_get(addr)
++                if let Some(cap) = std::env::var("FM1_CLK_TRACE").ok().and_then(|v| v.parse::<u32>().ok()) {
++                    use std::sync::atomic::{AtomicU32, Ordering};
++                    static N: AtomicU32 = AtomicU32::new(0);
++                    let from = std::env::var("FM1_TRACE_FROM_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
++                    if (0x10000..0x10060).contains(&addr) && self.periph.ms() >= from && N.fetch_add(1, Ordering::Relaxed) < cap {
++                        eprintln!("clk read  {addr:#07x} = {v:#010x} at {} ms", self.periph.ms());
++                    }
++                }
++                v
 +            }
              // JL_ANA (analog: WLA, DAC trim). 0x11978 is the DAC trim measurement after the
              // strobe at the same word: bit 5 = conversion done, bits 8-15 = the value (mid
@@ -177,11 +267,98 @@ index bbccae2..e912549 100644
                  let v = self.sfr_get(addr);
                  if addr == 0x11978 { (v & !0xff00) | 0x4_0000 | 0x8000 | 0x20 } else { v }
              }
+@@ -1429,6 +1488,13 @@ impl Soc {
+             // SPI2: transfers finish at once (CON bit 15 reads done)
+             Region::Spi2 => self.sfr_get(addr) | if addr == 0x11e00 { 0x8000 } else { 0 },
+             Region::Spi1 => {
++                if std::env::var_os("FM1_SPI1_READS").is_some() {
++                    use std::sync::atomic::{AtomicU32, Ordering};
++                    static N: AtomicU32 = AtomicU32::new(0);
++                    if N.fetch_add(1, Ordering::Relaxed) < 200 {
++                        eprintln!("spi1 read  {addr:#07x} at {} ms", self.periph.ms());
++                    }
++                }
+                 if addr == 0x11d00 {
+                     // CON: transfer-done, once the bytes have gone out (the FM-1 without `lcd_timed`:
+                     // always, so polls finish)
+@@ -1518,6 +1584,15 @@ impl Soc {
+                 }
+             }
+             Region::Gpio => {
++                if let Some(cap) = std::env::var("FM1_GPIOW_TRACE").ok().and_then(|v| v.parse::<u32>().ok()) {
++                    use std::sync::atomic::{AtomicU32, Ordering};
++                    static N: AtomicU32 = AtomicU32::new(0);
++                    let from = std::env::var("FM1_TRACE_FROM_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
++                    let skip: Vec<u32> = std::env::var("FM1_GPIOW_NOT").map(|v| v.split(',').filter_map(|x| u32::from_str_radix(x.trim(), 16).ok()).collect()).unwrap_or_default();
++                    if self.periph.ms() >= from && !skip.contains(&addr) && N.fetch_add(1, Ordering::Relaxed) < cap {
++                        eprintln!("gpio write {addr:#07x} = {value:#010x} at {} ms", self.periph.ms());
++                    }
++                }
+                 if let Some(h) = self.gpio_writes.as_mut() {
+                     *h.entry(addr).or_insert(0) += 1;
+                 }
+@@ -1557,6 +1632,14 @@ impl Soc {
+                 }
+             }
+             Region::Clk => {
++                if let Some(cap) = std::env::var("FM1_CLK_TRACE").ok().and_then(|v| v.parse::<u32>().ok()) {
++                    use std::sync::atomic::{AtomicU32, Ordering};
++                    static N: AtomicU32 = AtomicU32::new(0);
++                    let from = std::env::var("FM1_TRACE_FROM_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
++                    if self.periph.ms() >= from && N.fetch_add(1, Ordering::Relaxed) < cap {
++                        eprintln!("clk write {addr:#07x} = {value:#010x} at {} ms", self.periph.ms());
++                    }
++                }
+                 if addr == 0x10008 && value & 8 != 0 && self.sfr_get(addr) & 8 == 0 && !self.cpu1_released_once {
+                     // (once, as C1_CON's: set again later, with core 1 running, nothing would take
+                     // the latch, and the runner would stop cpu0 after every block call)
+@@ -1581,7 +1664,23 @@ impl Soc {
+                     self.sfr_set(addr, value);
+                 }
+             }
+-            Region::Spi1 => self.spi1_write(addr, value),
++            Region::Spi1 => {
++                if let Some(cap) = std::env::var("FM1_SPI1_TRACE").ok().and_then(|v| v.parse::<u32>().ok()) {
++                    use std::sync::atomic::{AtomicU32, Ordering};
++                    static N: AtomicU32 = AtomicU32::new(0);
++                    let from = std::env::var("FM1_TRACE_FROM_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
++                    if self.periph.ms() >= from && N.fetch_add(1, Ordering::Relaxed) < cap {
++                        if addr == 0x11d08 {
++                            let pa = self.sfr_get(0x50000); let pb = self.sfr_get(0x50040); let pc = self.sfr_get(0x50080);
++                            let iomap = self.sfr_get(0x51020);
++                            eprintln!("spi1 BUF {value:#04x} pa={pa:#06x} pb={pb:#06x} pc={pc:#06x} iomap1={iomap:#06x} at {} ms", self.periph.ms());
++                        } else {
++                            eprintln!("spi1 write {addr:#07x} = {value:#010x} at {} ms", self.periph.ms());
++                        }
++                    }
++                }
++                self.spi1_write(addr, value)
++            }
+             Region::Spi2 => self.spi2_write(addr, value),
+             // the CRC-16 unit (chip_crc16): [+4] = the register (the SDK seeds it with 0),
+             // each write to [+0] feeds one byte through CRC-16/CCITT (0x1021, MSB first).
 diff --git a/crates/fm1-soc/src/machine.rs b/crates/fm1-soc/src/machine.rs
-index eb785df..2d1b45e 100644
+index eb785df..8bd2ad2 100644
 --- a/crates/fm1-soc/src/machine.rs
 +++ b/crates/fm1-soc/src/machine.rs
-@@ -974,6 +974,9 @@ pub fn released_cpu1(soc: &mut Soc, ram_size: usize) -> Option<Cpu> {
+@@ -854,6 +854,7 @@ pub fn cpu0_between(cpu: &mut Cpu, soc: &mut Soc) {
+ /// `run_blocks` has them, checked here at every instruction: the first one fetched outside them
+ /// runs, then the CPU exception (DBG_MSG bit 12).
+ pub fn cpu0_step(cpu: &mut Cpu, soc: &mut Soc) -> Result<(), String> {
++    crate::LAST_PC.store(cpu.pc, std::sync::atomic::Ordering::Relaxed);
+     let (_, trip) = cpu.pc_enter(cpu.pc);
+     if let Err(e) = cpu.step(soc) {
+         return Err(format!("{e:?} at pc {:#010x}", cpu.pc));
+@@ -890,6 +891,8 @@ pub fn run_blocks(cpu: &mut Cpu, soc: &mut Soc, n: u32, pending_tick: &mut bool)
+             break;
+         }
+         cpu0_between(cpu, soc);
++        crate::LAST_PC.store(cpu.pc, std::sync::atomic::Ordering::Relaxed);
++        crate::LAST_SP.store(cpu.sp, std::sync::atomic::Ordering::Relaxed);
+         let now = soc.periph.cycles;
+         // not while a release is latched: run_fast's return must break below where it would
+         // without the skip (lib.rs latches again on any later 0 -> 1 of 0x10008 bit 3)
+@@ -974,6 +977,9 @@ pub fn released_cpu1(soc: &mut Soc, ram_size: usize) -> Option<Cpu> {
      if !std::mem::take(&mut soc.cpu1_release) && soc.read32(0x10008) & 8 == 0 {
          return None;
      }
@@ -242,3 +419,16 @@ index ce8bdfa..81a0347 100644
                          }
                      } else {
                          if self.adc_irq {
+diff --git a/crates/fm1-soc/src/script.rs b/crates/fm1-soc/src/script.rs
+index fcf8b7f..639dce8 100644
+--- a/crates/fm1-soc/src/script.rs
++++ b/crates/fm1-soc/src/script.rs
+@@ -52,7 +52,7 @@ pub fn queue(soc: &mut Soc, keys: &str) {
+             // a number, or a name on this board's panel (FM-1: `PLAY`, `C4`; SMK-37: `seqplay`, `k12`)
+             let id = id.parse::<u8>().ok().or_else(|| match soc.board {
+                 crate::Board::Smk37 => crate::smk::key_id(id),
+-                crate::Board::Fm1 => crate::periph::key_id(id),
++                crate::Board::Fm1 | crate::Board::Blackbox => crate::periph::key_id(id),
+             });
+             if let (Ok(t), Some(id)) = (t.trim().parse::<u64>(), id) {
+                 let at = soc.periph.cycle_of_ms(t);
