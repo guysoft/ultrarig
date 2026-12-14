@@ -1,0 +1,244 @@
+diff --git a/crates/fm1-emu/src/main.rs b/crates/fm1-emu/src/main.rs
+index 6fe331f..b8ff8e6 100644
+--- a/crates/fm1-emu/src/main.rs
++++ b/crates/fm1-emu/src/main.rs
+@@ -66,6 +66,10 @@ struct Args {
+     /// M-VAVE's stock firmware straight from its update package (.fwsc): XIP window, flash
+     /// chip and boot parameters from it (fm1_soc::stock_from_package)
+     fwsc: Option<String>,
++    /// another firmware's app area image to boot in a package's place (still scrambled)
++    app: Option<String>,
++    /// compile hot blocks (machine::run_blocks' JIT) instead of stepping every instruction
++    jit: bool,
+     /// a DX7 32-voice bank (.syx) for the stock firmware's patch slots 1-32
+     syx: Option<String>,
+     entry: u32,
+@@ -362,6 +366,41 @@ fn main() -> ExitCode {
+             }
+         }
+     }
++    // --app FILE: another firmware's app area image in place of the package's (the M-VAVE Black
++    // Box releases ship `a*_app.bin`, still scrambled the way the SFC expects it in flash).
++    if let (Some(app), Some(st)) = (&args.app, stock.as_mut()) {
++        let app = match std::fs::read(app) {
++            Ok(b) => b,
++            Err(e) => {
++                eprintln!("error: cannot read {}: {e}", args.app.as_deref().unwrap_or(""));
++                return ExitCode::FAILURE;
++            }
++        };
++        st.flash[XIP_FLASH_OFFSET..XIP_FLASH_OFFSET + app.len()].copy_from_slice(&app);
++        // the XIP window shows the app area unscrambled (the SFC decrypts it on the fly)
++        let key = fm1_soc::fwsc::flash_key(&st.flash).unwrap_or(0);
++        let mut plain = app.clone();
++        let mut ks = key;
++        for (i, b) in plain.iter_mut().enumerate() {
++            if i % 32 == 0 {
++                ks = key ^ ((i >> 2) as u16);
++            }
++            *b ^= ks as u8;
++            ks = (ks << 1) ^ if ks & 0x8000 != 0 { 0x1021 } else { 0 };
++        }
++        st.xip.resize(plain.len(), 0);
++        st.xip.copy_from_slice(&plain);
++        st.app_end = XIP_FLASH_OFFSET + app.len();
++        st.entry = XIP_BASE + 0x120;
++        args.entry = st.entry;
++    }
++    if let (Ok(fill), Some(st)) = (std::env::var("FM1_FILL_ABOVE"), stock.as_mut()) {
++        let byte = if fill == "zero" { 0x00 } else { 0xff };
++        let from: usize = std::env::var("FM1_FILL_FROM").ok().and_then(|v| usize::from_str_radix(&v, 16).ok()).unwrap_or(0xa3000);
++        for b in &mut st.flash[from..] {
++            *b = byte;
++        }
++    }
+     let read = if let Some(st) = &stock { Ok(st.xip.clone()) } else { std::fs::read(&args.bin) };
+     let mut image = match read {
+         Ok(b) => b,
+@@ -402,7 +441,8 @@ fn main() -> ExitCode {
+     let opts = machine::Options {
+         ram_size: args.ram,
+         // (every instruction is stepped here, to be traced: none is skipped, none compiled)
+-        skip_idle: false,
++        skip_idle: std::env::var_os("FM1_SKIP_IDLE").is_some(),
++        jit: args.jit,
+         // the SPL hands cpu0 over in user mode: crt0s set `sp` and then a different `ssp`
+         // (the stock app's two stacks, Felucca's _ustack/_sstack); cpu1 starts in supervisor mode
+         // (the stock stub leaves it with `rti`). FM1_SUPERVISOR_START: the old single stack.
+@@ -511,6 +551,12 @@ fn main() -> ExitCode {
+     for _ in 0..args.steps {
+         // a chip reset (the watchdog, PR_PWR): cpu0 from its start, core 1 held again
+         if soc.reset_due() {
++            if std::env::var_os("FM1_RESET_TRACE").is_some() {
++                for (ci, t) in tails.iter().enumerate() {
++                    let pcs: Vec<String> = t.iter().rev().take(24).map(|(pc, name, _)| format!("{pc:#010x} {name}")).collect();
++                    println!("  pre-reset c{ci}: {}", pcs.join(" | "));
++                }
++            }
+             soc.chip_reset(&mut cpus[0]);
+             cpus.truncate(1);
+             cpu1_started = false;
+@@ -572,6 +618,16 @@ fn main() -> ExitCode {
+                     for (pc, name, sp) in &tail {
+                         println!("    {pc:#010x} sp={sp:#010x} {name}");
+                     }
++                    // and the return addresses saved on the stack, from the top 16 words
++                    let raw: Vec<String> = (0..8u32).map(|k| format!("{:#010x}", soc.read32(cpu.sp.wrapping_add(4 * k)))).collect();
++                    println!("    [sp] {}", raw.join(" "));
++                    for k in 0..96u32 {
++                        let a = cpu.sp.wrapping_add(4 * k);
++                        let v = soc.read32(a);
++                        if (XIP_BASE..XIP_BASE + 0x0010_0000).contains(&v) || (RAM_BASE..RAM_BASE + 0x0010_0000).contains(&v) {
++                            println!("    stack+{:#04x} @{a:#010x}: {v:#010x}", 4 * k);
++                        }
++                    }
+                 }
+             }
+             if total_steps > 0 && total_steps % dump_every == 0 {
+@@ -959,6 +1015,8 @@ fn parse_args() -> Option<Args> {
+         bin: String::new(),
+         flash: None,
+         raw_flash: None,
++        app: None,
++        jit: false,
+         fwsc: None,
+         syx: None,
+         entry: XIP_BASE, // reset vector; the CRT sets sp/ssp and copies .data
+@@ -1003,6 +1061,14 @@ fn parse_args() -> Option<Args> {
+                 args.raw_flash = Some(a.get(i + 1)?.clone());
+                 i += 2;
+             }
++            "--app" => {
++                args.app = Some(a.get(i + 1)?.clone());
++                i += 2;
++            }
++            "--jit" => {
++                args.jit = true;
++                i += 1;
++            }
+             "--flash" => {
+                 args.flash = Some(a.get(i + 1)?.clone());
+                 i += 2;
+diff --git a/crates/fm1-soc/src/lib.rs b/crates/fm1-soc/src/lib.rs
+index bbccae2..e912549 100644
+--- a/crates/fm1-soc/src/lib.rs
++++ b/crates/fm1-soc/src/lib.rs
+@@ -876,6 +876,12 @@ impl Soc {
+     }
+ 
+     fn log_unknown(&mut self, addr: u32, width: u8, is_write: bool, value: u32) {
++        if addr < NULL_PAGE && std::env::var_os("FM1_NULL_TRACE").is_some() {
++            eprintln!(
++                "null-page {} at {addr:#06x} width {width} value {value:#x}",
++                if is_write { "write" } else { "read" }
++            );
++        }
+         self.unknown_log.push(UnknownAccess {
+             addr,
+             width,
+@@ -952,6 +958,9 @@ impl Soc {
+     /// report reads both); fm1-emu did not have them, so code that trips one on an FM-1 (a probe
+     /// run from RAM outside the PC limits, 2026-10-24) ran on here.
+     pub fn guard_trip(&mut self, bit: u32) {
++        if std::env::var_os("FM1_GUARD_TRACE").is_some() {
++            eprintln!("guard trip bit {bit} (DBG_EN={:#x})", self.sfr_get(0x1eee340));
++        }
+         self.dbg_cause |= 1 << bit;
+         if bit == 12 {
+             // once per acknowledgement (`pc_guard_spent`)
+@@ -1391,13 +1400,29 @@ impl Soc {
+             Region::Usb if (usb::USB_LO..=usb::USB_HI).contains(&addr) => self.usb.read(addr, self.periph.cycles),
+             // (the second USB PHY ready: bit 4 of its control word, once it is powered up)
+             Region::Usb if addr == 0x16800 => self.sfr_get(addr) | 0x10,
+-            Region::Iomap | Region::Usb | Region::Clk => self.sfr_get(addr),
++            Region::Iomap | Region::Usb | Region::Clk => {
++                if let Some(cap) = std::env::var("FM1_READ_TRACE").ok().and_then(|v| v.parse::<u32>().ok()) {
++                    use std::sync::atomic::{AtomicU32, Ordering};
++                    static N: AtomicU32 = AtomicU32::new(0);
++                    if (0x10000..0x10100).contains(&addr) && N.fetch_add(1, Ordering::Relaxed) < cap {
++                        eprintln!("clk read {addr:#07x}");
++                    }
++                }
++                self.sfr_get(addr)
++            }
+             // JL_ANA (analog: WLA, DAC trim). 0x11978 is the DAC trim measurement after the
+             // strobe at the same word: bit 5 = conversion done, bits 8-15 = the value (mid
+             // scale here), bit 18 = "this trim step is right". With these the stock
+             // firmware's audio_ana calibration finishes at once instead of polling forever
+             // (a trim only nudges the DAC's DC offset).
+             Region::Ana => {
++                if std::env::var_os("FM1_ANA_TRACE").is_some() && std::env::var_os("FM1_ANA_ONCE").is_none() {
++                    use std::sync::atomic::{AtomicU32, Ordering};
++                    static N: AtomicU32 = AtomicU32::new(0);
++                    if N.fetch_add(1, Ordering::Relaxed) < 400 {
++                        eprintln!("ana read {addr:#07x}");
++                    }
++                }
+                 let v = self.sfr_get(addr);
+                 if addr == 0x11978 { (v & !0xff00) | 0x4_0000 | 0x8000 | 0x20 } else { v }
+             }
+diff --git a/crates/fm1-soc/src/machine.rs b/crates/fm1-soc/src/machine.rs
+index eb785df..2d1b45e 100644
+--- a/crates/fm1-soc/src/machine.rs
++++ b/crates/fm1-soc/src/machine.rs
+@@ -974,6 +974,9 @@ pub fn released_cpu1(soc: &mut Soc, ram_size: usize) -> Option<Cpu> {
+     if !std::mem::take(&mut soc.cpu1_release) && soc.read32(0x10008) & 8 == 0 {
+         return None;
+     }
++    if std::env::var_os("FM1_NO_CPU1").is_some() {
++        return None;
++    }
+     soc.cpu1_idle = false;
+     let entry = soc.read32(0x01C7_FFF8);
+     let in_code = (0x0200_0000..0x0300_0000).contains(&entry) || (RAM_BASE..RAM_BASE + ram_size as u32).contains(&entry);
+diff --git a/crates/fm1-soc/src/p33.rs b/crates/fm1-soc/src/p33.rs
+index 4480ddb..c2b791d 100644
+--- a/crates/fm1-soc/src/p33.rs
++++ b/crates/fm1-soc/src/p33.rs
+@@ -138,6 +138,14 @@ impl P33 {
+             }
+             2 => {
+                 let i = Self::index(self.addr, self.con & 0x100 != 0);
++                if let Some(cap) = std::env::var("FM1_P33_TRACE").ok().and_then(|v| v.parse::<u32>().ok()) {
++                    use std::sync::atomic::{AtomicU32, Ordering};
++                    static N: AtomicU32 = AtomicU32::new(0);
++                    let n = N.fetch_add(1, Ordering::Relaxed);
++                    if n < cap {
++                        eprintln!("p33 {} addr {:#05x} cmd {:#04x} data {b:#04x}", if self.cmd & 0x80 != 0 { "read " } else { "write" }, self.addr, self.cmd);
++                    }
++                }
+                 if self.cmd & 0x80 != 0 {
+                     return self.regs[i];
+                 }
+diff --git a/crates/fm1-soc/src/periph.rs b/crates/fm1-soc/src/periph.rs
+index ce8bdfa..81a0347 100644
+--- a/crates/fm1-soc/src/periph.rs
++++ b/crates/fm1-soc/src/periph.rs
+@@ -1076,6 +1076,13 @@ impl Periph {
+         // Felucca and its forks scan the matrix with ~0.5 M writes a second) but PD0, the flash
+         // chip select, nor for the counters' words that ignore writes (the stock firmware's core
+         // 1 writes TIMER5's ~1.3 M times a second).
++        if let Some(cap) = std::env::var("FM1_ALNK_TRACE").ok().and_then(|v| v.parse::<u32>().ok()) {
++            use std::sync::atomic::{AtomicU32, Ordering};
++            static N: AtomicU32 = AtomicU32::new(0);
++            if (0x12e00..=0x12e3f).contains(&addr) || (0x15100..=0x1513f).contains(&addr) && N.fetch_add(1, Ordering::Relaxed) < cap {
++                eprintln!("alnk write {addr:#07x} = {v:#010x} at {} ms", self.ms());
++            }
++        }
+         let untimed = matches!(addr, 0x13100 | 0x13104) && self.board != crate::Board::Smk37
+             || matches!(addr, 0x50000..=0x501ff) && addr != 0x500c0
+             || matches!(addr, 0x10808 | 0x10904);
+@@ -1163,10 +1170,11 @@ impl Periph {
+                             let ch = (v >> 8) & 0xf;
+                             self.adc_sample = self.row_reading(ch).unwrap_or(self.adc_value[ch as usize]);
+                             self.adc_done = true;
+-                            if self.adc_irq != (v & 0x20 != 0) {
++                            let arm_irq = v & 0x20 != 0 && std::env::var_os("FM1_ADC_NOIRQ").is_none();
++                            if self.adc_irq != arm_irq {
+                                 self.next_due = 0;
+                             }
+-                            self.adc_irq = v & 0x20 != 0;
++                            self.adc_irq = arm_irq;
+                         }
+                     } else {
+                         if self.adc_irq {

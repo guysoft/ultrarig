@@ -1,42 +1,26 @@
 //! Native bring-up probe for a future browser emulator. No firmware is bundled.
+//!
+//! Boots a Black Box app area image in place of the stock package's own app: the flash keeps the
+//! image scrambled the way the SFC expects it, the XIP window gets the decrypted copy, and both
+//! the boot parameters and the app area's end come from the package it sits in.
 use fm1_soc::{
-    fwsc::{full_flash, raw_flash},
+    fwsc::{flash_key, full_flash, raw_flash},
     machine::{Machine, Options},
     stock_from_package, XIP_FLASH_OFFSET,
 };
 use std::{collections::BTreeMap, env, fs, process::ExitCode};
 
-fn probe(stock_path: &str, app_path: &str) -> Result<(), String> {
-    let read = |path| fs::read(path).map_err(|e| format!("{path}: {e}"));
-    let package = read(stock_path)?;
-    let mut stock = stock_from_package(&package, None)?;
-    if stock.identity != "BlackBox_017" || stock.key != 0x980f {
-        return Err("expected the stock BlackBox_017 update package".into());
-    }
-    let app = read(app_path)?;
-    if app.len() != 0xaa000 || !app.starts_with(&[0xbc, 0xa1, 0x16, 0xc3]) {
-        return Err("expected the alpha14.1 Black Box 016/017/019/020 app image".into());
-    }
-    let end = XIP_FLASH_OFFSET + app.len();
-    // Use the actual donor flash, without the FM-1 synthesizer's default patches.
-    stock.flash = full_flash(&raw_flash(&package)?, stock.flash.len());
-    stock.flash[XIP_FLASH_OFFSET..end].copy_from_slice(&app);
-    stock.xip.resize(app.len(), 0);
-    stock.app_end = end;
-    let mut machine = Machine::from_stock(
-        stock,
-        &Options {
-            sfc: true,
-            jit: true,
-            skip_idle: false,
-            mhz: 396,
-            ..Options::default()
-        },
-    );
-    // Run in slices so each requested reset reports where it came from.
+/// Run `steps` instructions in slices so every requested reset reports where it came from.
+fn run(machine: &mut Machine, steps: u64) {
     let mut resets = 0;
-    for _ in 0..40 {
-        let run = machine.run(5_000_000);
+    let mut done = 0;
+    let mut samples: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut dumped = false;
+    while done < steps {
+        let slice = (steps - done).min(10_000);
+        let run = machine.run(slice as u32);
+        done += slice;
+        *samples.entry(machine.cpu.pc).or_insert(0) += 1;
         if machine.soc.resets != resets {
             resets = machine.soc.resets;
             eprintln!(
@@ -48,7 +32,90 @@ fn probe(stock_path: &str, app_path: &str) -> Result<(), String> {
         if run.is_err() {
             break;
         }
+        if !dumped && (0x2090344..=0x209034a).contains(&machine.cpu.pc) {
+            dumped = true;
+            let sp = machine.cpu.sp;
+            eprintln!(
+                "late delay loop at {} ms, sp={sp:#010x}",
+                machine.soc.periph.ms()
+            );
+            for k in 0..160u32 {
+                let a = sp.wrapping_add(4 * k);
+                let v = machine.soc.ram.read32(a.wrapping_sub(0x01c0_0000));
+                if (0x02000000..0x03000000).contains(&v) {
+                    eprintln!("  stack+{:#05x} {v:#010x}", 4 * k);
+                }
+            }
+        }
     }
+    let mut top: Vec<_> = samples.into_iter().collect();
+    top.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    for (pc, n) in top.into_iter().take(6) {
+        eprintln!("sampled pc {pc:#010x}: {n}");
+    }
+}
+
+fn probe(stock_path: &str, app_path: &str, steps: u64) -> Result<(), String> {
+    let read = |path| fs::read(path).map_err(|e| format!("{path}: {e}"));
+    let package = read(stock_path)?;
+    let mut stock = stock_from_package(&package, None)?;
+    if stock.identity != "BlackBox_017" || stock.key != 0x980f {
+        return Err("expected the stock BlackBox_017 update package".into());
+    }
+    let app = read(app_path)?;
+    if app.len() != 0xaa000 || !app.starts_with(&[0xbc, 0xa1, 0x16, 0xc3]) {
+        return Err("expected the alpha14.1 Black Box 016/017/019/020 app image".into());
+    }
+    // The package holds no data above the protected image: on a pedal the VM config, the BT
+    // pairing area and the preset area carry factory contents, here they are erased (0xFF).
+    stock.flash = full_flash(&raw_flash(&package)?, stock.flash.len());
+    stock.flash[XIP_FLASH_OFFSET..XIP_FLASH_OFFSET + app.len()].copy_from_slice(&app);
+    // The XIP window shows the app area unscrambled (the SFC decrypts it on the fly).
+    let key = flash_key(&stock.flash).unwrap_or(0);
+    let mut plain = app.clone();
+    let mut ks = key;
+    for (i, b) in plain.iter_mut().enumerate() {
+        if i % 32 == 0 {
+            ks = key ^ ((i >> 2) as u16);
+        }
+        *b ^= ks as u8;
+        ks = (ks << 1) ^ if ks & 0x8000 != 0 { 0x1021 } else { 0 };
+    }
+    stock.xip = plain;
+    stock.app_end = XIP_FLASH_OFFSET + app.len();
+    let mut machine = Machine::from_stock(
+        stock,
+        &Options {
+            jit: true,
+            ram_size: env::var("FM1_RAM")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1 << 20),
+            skip_idle: true,
+            mhz: 396,
+            ..Options::default()
+        },
+    );
+    // The Black Box reads its footswitches from an ADC ladder (channel 9), the knob from 10 and
+    // the battery from 8; the emulator's FM-1 defaults are mid-scale, which can look like a held
+    // switch. FM1_ADC_CH9 / FM1_ADC_CH10 set them.
+    for (var, ch) in [
+        ("FM1_ADC_CH9", 9usize),
+        ("FM1_ADC_CH10", 10),
+        ("FM1_ADC_CH8", 8),
+    ] {
+        if let Ok(v) = env::var(var) {
+            if let Ok(v) = v.parse::<u16>() {
+                machine.soc.periph.adc_value[ch] = v;
+            }
+        }
+    }
+    if env::var_os("FM1_USB").is_some() {
+        let hz = machine.soc.periph.hz;
+        machine.soc.usb.plug(hz);
+        eprintln!("usb host plugged in");
+    }
+    run(&mut machine, steps);
     let soc = &machine.soc;
     eprintln!(
         "time_ms={} cpu0={:#010x} cpu1={:?} resets={} audio_halves={} lcd_frames={}",
@@ -59,6 +126,36 @@ fn probe(stock_path: &str, app_path: &str) -> Result<(), String> {
         soc.periph.audio_halves,
         soc.lcd.frames,
     );
+    if let Ok(out) = env::var("FM1_LCD_BMP") {
+        fm1_soc::write_bmp(&out, &soc.lcd.fb, soc.lcd.inverted)
+            .map_err(|e| format!("{out}: {e}"))?;
+        eprintln!("lcd written to {out}");
+    }
+    if env::var_os("FM1_RAM_STRINGS").is_some() {
+        let ram: Vec<u8> = (0..soc.ram.len() as u32)
+            .map(|i| soc.ram.read8(i))
+            .collect();
+        let mut run = String::new();
+        let mut at = 0usize;
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, &b) in ram.iter().enumerate() {
+            if (0x20..0x7f).contains(&b) {
+                if run.is_empty() {
+                    at = i;
+                }
+                run.push(b as char);
+            } else {
+                if run.len() >= 8 && seen.insert(run.clone()) {
+                    eprintln!("ram {:#08x}: {run:?}", at);
+                }
+                run.clear();
+            }
+        }
+    }
+    if let Ok(out) = env::var("FM1_FLASH_OUT") {
+        fs::write(&out, &soc.flash.mem).map_err(|e| format!("{out}: {e}"))?;
+        eprintln!("flash written to {out}");
+    }
     let console = soc.console_string();
     for line in console
         .lines()
@@ -78,42 +175,11 @@ fn probe(stock_path: &str, app_path: &str) -> Result<(), String> {
     }
     let mut accesses: Vec<_> = counts.into_iter().collect();
     accesses.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
-    for ((addr, is_write), count) in accesses.into_iter().take(8) {
+    for ((addr, is_write), count) in accesses.into_iter().take(10) {
         eprintln!(
             "unmodeled {} at {addr:#010x}: {count}",
             if is_write { "write" } else { "read" }
         );
-    }
-    // A firmware log or panic record, if the guest left one in RAM.
-    let mut seen = std::collections::BTreeSet::new();
-    let ram: Vec<u8> = (0..soc.ram.len() as u32)
-        .map(|i| soc.ram.read8(i))
-        .collect();
-    let mut run = String::new();
-    let mut at = 0usize;
-    let mut found = Vec::new();
-    for (i, &b) in ram.iter().enumerate() {
-        if (0x20..0x7f).contains(&b) {
-            if run.is_empty() {
-                at = i;
-            }
-            run.push(b as char);
-        } else {
-            if run.len() >= 10 && seen.insert(run.clone()) {
-                found.push((at, run.clone()));
-            }
-            run.clear();
-        }
-    }
-    for (at, text) in found
-        .iter()
-        .rev()
-        .take(25)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-    {
-        eprintln!("ram {at:#08x}: {text:?}");
     }
     if soc.resets != 0 || soc.periph.audio_halves == 0 {
         return Err("did not reach stable audio processing".into());
@@ -123,8 +189,15 @@ fn probe(stock_path: &str, app_path: &str) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().collect();
-    if let [_, stock, app] = args.as_slice() {
-        return match probe(stock, app) {
+    if let [_, stock, app, steps] = args.as_slice() {
+        let steps = match steps.parse() {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("bad step count: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        return match probe(stock, app, steps) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("{e}");
@@ -132,6 +205,6 @@ fn main() -> ExitCode {
             }
         };
     }
-    eprintln!("usage: blackbox_probe STOCK_017.fwsc a141pub_bb_app.bin");
+    eprintln!("usage: blackbox_probe STOCK_017.fwsc a141pub_bb_app.bin STEPS");
     ExitCode::from(2)
 }
